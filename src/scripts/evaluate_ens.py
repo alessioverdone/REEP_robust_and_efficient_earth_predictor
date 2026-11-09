@@ -301,11 +301,14 @@ def predict_pixels(batch: Dict, bundle: viz.DitBundle, device: torch.device, n_t
     split e la finestra target si copre a blocchi (predict_autoregressive).
     """
     from src.model import diffusion_utils as du
+    from src.model.condition_utils import apply_weather
 
     cfg = bundle.cfg
     imgs = batch[cfg.diffusion.input_key]
     with torch.no_grad(), viz.autocast_context(device, bundle.mixed_precision):
         if plan is None:
+            # diffusion.weather: the observed weather of the predicted frames, or the forecast
+            batch = apply_weather(bundle.weather, batch)
             forecasts = du.sample_forecast(
                 batch, imgs[:, :-n_target], bundle.model, bundle.conditioner,
                 bundle.first_stage_model, bundle.sampler, bundle.denoiser, cfg.diffusion,
@@ -324,10 +327,13 @@ def predict_autoregressive(batch: Dict, bundle: viz.DitBundle, plan: WindowPlan,
 
     Blocco 0: contesto = gli ultimi window_context frame osservati. Blocco k > 0: contesto
     = gli ultimi window_context frame predetti dal blocco k - 1 (in pixel, gia' clampati:
-    il VAE li ricodifica). Il meteo del blocco e' quello reale dei suoi frame. Ogni
-    blocco predice window_predict frame; i blocchi si concatenano.
+    il VAE li ricodifica). Il meteo del blocco e' quello reale dei suoi frame; con
+    diffusion.weather.source = condition i frame predetti del blocco hanno invece la
+    previsione del Condition Predictor, fatta dal meteo reale dei suoi frame di contesto.
+    Ogni blocco predice window_predict frame; i blocchi si concatenano.
     """
     from src.model import diffusion_utils as du
+    from src.model.condition_utils import apply_weather
 
     cfg = bundle.cfg
     imgs = batch[cfg.diffusion.input_key]
@@ -337,7 +343,8 @@ def predict_autoregressive(batch: Dict, bundle: viz.DitBundle, plan: WindowPlan,
     chains: List[List[torch.Tensor]] = [[] for _ in range(n_samples)]
     for k in range(plan.n_windows):
         start = plan.start(k)
-        window = {**batch, "meso_condition_image": meso[:, start:start + plan.window_length]}
+        window = apply_weather(bundle.weather,
+                               {**batch, "meso_condition_image": meso[:, start:start + plan.window_length]})
         for i in range(n_samples):
             forecast = du.sample_forecast(
                 window, contexts[i], bundle.model, bundle.conditioner, bundle.first_stage_model,
@@ -865,6 +872,7 @@ def parse_args(argv: Optional[Sequence[str]] = None):
                    help="cartella che contiene <split>_test_split/{context,target} "
                         "(default: la cartella che contiene paths.raw_dir, cioe' data/raw)")
     p.add_argument("--log-level", default="INFO")
+    viz.add_weather_arguments(p)
     return p.parse_args(argv)
 
 
@@ -897,6 +905,7 @@ def evaluate_run(args, raise_on_failure: bool = True) -> List[Dict[str, object]]
 
     run_dir = viz.resolve_run(args.model, family_dir)
     cfg = viz.load_run_config(run_dir)
+    viz.override_weather(cfg, args.weather_source, args.weather_checkpoint)
     ckpt = viz.resolve_dit_checkpoint(run_dir, args.checkpoint)
     device = viz.resolve_device(args.device)
 
@@ -917,6 +926,7 @@ def evaluate_run(args, raise_on_failure: bool = True) -> List[Dict[str, object]]
     print(f"device      : {device}")
     print(f"split       : {', '.join(s.name for s in args.split)} | K={args.num_samples} | "
           f"seed {args.seed}")
+    print(f"weather     : {cfg.diffusion.weather.source}")
     if args.autoregressive:
         print("modo        : autoregressivo (finestre del training) su extreme e seasonal")
     print(f"output      : {(run_dir / 'results' / STATISTICS_DIRNAME).as_posix()}")

@@ -17,9 +17,11 @@ import logging
 import os
 import sys
 from dataclasses import dataclass, field
+from typing import Optional
 
 import diffusers
 import torch
+import torch.nn as nn
 import transformers
 from accelerate import Accelerator
 from accelerate.logging import get_logger
@@ -90,6 +92,9 @@ class Runtime:
     # live report on W&B: set by start_tracker() once the config is resolved,
     # a no-op until then and with wandb.enabled=false
     tracker: Tracker = field(default_factory=Tracker)
+    # frozen Condition Predictor when diffusion.weather.source = condition, else None:
+    # set by run_diffusion_train.py, applied to every batch (apply_weather)
+    weather: Optional[nn.Module] = None
 
 
 def _resolve_dtypes(cfg: TrainCfg, accelerator: Accelerator) -> tuple[torch.dtype, torch.dtype]:
@@ -250,9 +255,13 @@ def setup_autoencoder_runtime(cfg: TrainCfg,
         torch.backends.cuda.matmul.allow_tf32 = True
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    auto = cfg.autoencoder
+    if auto.type == "mae":
+        kind = f"mae ({auto.mae.stage}) | patch_size={auto.down_ratio}"
+    else:
+        kind = f"vae | block_out_channels={list(auto.block_out_channels)}"
     ae_logger.info(f"[autoencoder] device={device} | seed={cfg.run.seed} | "
-                   f"latent_channels={cfg.autoencoder.latent_channels} | "
-                   f"block_out_channels={list(cfg.autoencoder.block_out_channels)}")
+                   f"latent_channels={auto.latent_channels} | {kind}")
     return AutoencoderRuntime(device=device, datenow=outputs.timestamp)
 
 

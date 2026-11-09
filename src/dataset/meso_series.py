@@ -29,6 +29,14 @@ Writes condition.series_dir (data/preprocessed/<name>/condition_<meso_agg>/):
 A cube is left out (and listed in series.json) when it cannot be read, or when a
 frame has no value at all for a variable (all the central cells missing on all
 its days): the model needs a complete table.
+
+With preprocessing.nan_options = temporal (src/dataset/nan_fill.py) the missing
+weather is filled instead, exactly as the DiT dataloader does (aggregate_meso): the
+cells of the crop take the mean of the adjacent days, never across the day where
+the target starts (condition.n_context frames; the context of the test split for
+the test series), and a day missing everywhere around takes the mean of the grid.
+No cube is left out for it; what could still be missing is set to 0 after the
+normalization (normalize), like the DiT does.
 """
 
 import sys
@@ -53,6 +61,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from src.config import TrainCfg, load_config, project_path, resolve_config_path, save_config, use_project_dir
 from src.dataset.dataloader_s2_dif import MESO_DYNAMIC_KEY, aggregate_meso, minmax_pm1
+from src.dataset.nan_fill import SPATIAL, TEMPORAL
 from src.dataset.dataset_info import dataset_identity, load_dataset_info, split_files
 
 logger = logging.getLogger(__name__)
@@ -72,11 +81,16 @@ TEST_SPLIT_FRAMES = {
 def series_parameters(cfg: TrainCfg) -> dict:
     """What defines the content of the series: stored in series.json and compared at every use."""
     cond = cfg.condition
-    return {"T": cond.T,
-            "n_channels": cond.n_channels,
-            "steps_per_frame": cond.steps_per_frame,
-            "center_crop": cond.center_crop,
-            "meso_agg": cond.meso_agg}
+    params = {"T": cond.T,
+              "n_channels": cond.n_channels,
+              "steps_per_frame": cond.steps_per_frame,
+              "center_crop": cond.center_crop,
+              "meso_agg": cond.meso_agg}
+    if cond.nan_options != SPATIAL:
+        # only when it is not the default: the series extracted before the option
+        # existed stay valid
+        params.update({"nan_options": cond.nan_options, "n_context": cond.n_context})
+    return params
 
 
 def series_dir(cfg: TrainCfg) -> Path:
@@ -116,16 +130,18 @@ def _init_worker(params: dict) -> None:
                             level=logging.INFO)
 
 
-def _reduce(md: np.ndarray, n_frames: int, source) -> np.ndarray:
+def _reduce(md: np.ndarray, n_frames: int, source, n_context: Optional[int] = None) -> np.ndarray:
     """
     mesodynamic -> (n_frames, n_channels) with aggregate_meso, the computation
-    of the DiT dataloader. A frame whose days are all missing for a variable is
-    NaN whatever the aggregation: 'sum' (nansum) would turn it into a 0, a value
-    the cube does not have, and the cube must be left out instead.
+    of the DiT dataloader (`n_context` frames of context, used by the temporal
+    fill). A frame whose days are all missing for a variable is NaN whatever the
+    aggregation: 'sum' (nansum) would turn it into a 0, a value the cube does not
+    have, and the cube must be left out instead.
     """
     p = _WORKER_CFG
     kwargs = dict(n_channels=p["n_channels"], n_time=n_frames, steps_per_frame=p["steps_per_frame"],
-                  center_crop=p["center_crop"], source=source)
+                  center_crop=p["center_crop"], source=source, n_context=n_context,
+                  nan_options=p.get("nan_options", SPATIAL))
     series = aggregate_meso(md, agg=p["meso_agg"], **kwargs)
     if p["meso_agg"] != "mean":
         series[np.isnan(aggregate_meso(md, agg="mean", **kwargs))] = np.nan
@@ -137,19 +153,20 @@ def _cube_series(path_str: str) -> tuple[Optional[np.ndarray], Optional[str]]:
     try:
         with np.load(path_str) as z:
             md = z[MESO_DYNAMIC_KEY]
-        return _reduce(md, _WORKER_CFG["T"], path_str), None
+        return _reduce(md, _WORKER_CFG["T"], path_str, _WORKER_CFG.get("n_context")), None
     except Exception as error:
         return None, str(error)
 
 
-def _test_cube_series(task: tuple[str, str, int]) -> tuple[Optional[np.ndarray], Optional[str]]:
+def _test_cube_series(task: tuple[str, str, int, int]) -> tuple[Optional[np.ndarray], Optional[str]]:
     """
     Series of a cube of an EarthNet test split, whose weather may be split in
     two files: the context one, and the target one. The days of the context
     are used alone when they cover all the frames, otherwise followed by the
     days of the target (the rule of merge_pair in inference_visualization.py).
+    The task is (context file, target file, frames, frames of context of the split).
     """
-    ctx_path, tgt_path, n_frames = task
+    ctx_path, tgt_path, n_frames, n_context = task
     p = _WORKER_CFG
     need = n_frames * p["steps_per_frame"]
     try:
@@ -161,7 +178,7 @@ def _test_cube_series(task: tuple[str, str, int]) -> tuple[Optional[np.ndarray],
                     raise ValueError(f"{Path(ctx_path).name}: {md.shape[3]} days of {MESO_DYNAMIC_KEY} "
                                      f"in the context and none in the target, {need} needed")
                 md = np.concatenate([md, tgt[MESO_DYNAMIC_KEY]], axis=3)
-        return _reduce(md, n_frames, ctx_path), None
+        return _reduce(md, n_frames, ctx_path, n_context), None
     except Exception as error:
         return None, str(error)
 
@@ -220,13 +237,18 @@ def list_test_pairs(test_dir: Path) -> list[tuple[str, Path, Path]]:
     return pairs
 
 
-def _collect(names: Sequence[str], results: list) -> tuple[list, list, dict]:
-    """Splits the results of a split into (kept names, kept series, left out {name: reason})."""
+def _collect(names: Sequence[str], results: list,
+             keep_missing: bool = False) -> tuple[list, list, dict]:
+    """
+    Splits the results of a split into (kept names, kept series, left out {name: reason}).
+    With keep_missing (temporal fill) a series with values still missing is kept: they
+    become 0 after the normalization.
+    """
     kept_names, kept, left_out = [], [], {}
     for name, (series, error) in zip(names, results):
         if series is None:
             left_out[name] = f"unreadable: {error}"
-        elif not np.isfinite(series).all():
+        elif not keep_missing and not np.isfinite(series).all():
             left_out[name] = f"{int((~np.isfinite(series)).sum())} missing values"
         else:
             kept_names.append(name)
@@ -260,6 +282,10 @@ def build_series(cfg: TrainCfg, overwrite: bool = False) -> dict:
                 f"aggregation {cond.meso_agg}, {cond.center_crop}x{cond.center_crop} central cells "
                 f"-> {out_dir}")
 
+    keep_missing = cond.nan_options == TEMPORAL
+    if keep_missing:
+        logger.info(f"[meso_series] nan_options=temporal: missing weather filled with the "
+                    f"adjacent days (context {cond.n_context} frames), no cube left out for it")
     splits, left_out, train_lo_hi = {}, {}, None
     for split in ("train", "val"):
         files = split_files(dataset, split, raw_dir)
@@ -273,7 +299,7 @@ def build_series(cfg: TrainCfg, overwrite: bool = False) -> dict:
                 raise SystemExit(f"[meso_series] no readable train cube in {raw_dir}")
             stacked = np.stack(readable)
             train_lo_hi = (np.nanmin(stacked, axis=(0, 1)), np.nanmax(stacked, axis=(0, 1)))
-        kept_names, kept, left_out[split] = _collect(names, results)
+        kept_names, kept, left_out[split] = _collect(names, results, keep_missing)
         splits[split] = len(_save_split(out_dir, split, kept_names, kept, cond.T, cond.n_channels))
 
     for split in cond.test_splits:
@@ -283,9 +309,10 @@ def build_series(cfg: TrainCfg, overwrite: bool = False) -> dict:
             continue
         pairs = list_test_pairs(test_dir)
         n_frames = sum(TEST_SPLIT_FRAMES[split])
-        results = _run(_test_cube_series, [(str(c), str(t), n_frames) for _, c, t in pairs],
+        results = _run(_test_cube_series,
+                       [(str(c), str(t), n_frames, TEST_SPLIT_FRAMES[split][0]) for _, c, t in pairs],
                        params, cond.extract_workers, split)
-        kept_names, kept, left_out[split] = _collect([n for n, _, _ in pairs], results)
+        kept_names, kept, left_out[split] = _collect([n for n, _, _ in pairs], results, keep_missing)
         splits[split] = len(_save_split(out_dir, split, kept_names, kept, n_frames, cond.n_channels))
 
     lo, hi = train_lo_hi
@@ -375,7 +402,7 @@ def check_series_fit(cfg: TrainCfg, ckpt: dict) -> None:
     info = json.loads(path.read_text())
     trained = ckpt["series"]
     problems = [f"{key} {info['parameters'][key]!r} instead of {trained[key]!r}"
-                for key in ("meso_agg", "T", "steps_per_frame", "center_crop")
+                for key in ("meso_agg", "T", "steps_per_frame", "center_crop", "nan_options")
                 if info["parameters"].get(key) != trained.get(key)]
     if info["dataset"]["id"] != (ckpt.get("dataset") or {}).get("id"):
         problems.append(f"dataset id {info['dataset']['id']} instead of {(ckpt.get('dataset') or {}).get('id')}")
@@ -404,8 +431,13 @@ def load_stats(cfg: TrainCfg) -> tuple[np.ndarray, np.ndarray]:
 
 
 def normalize(series: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
-    """Units of the cubes -> [-1, 1], the formula of cond_stats.json (minmax_pm1)."""
-    return minmax_pm1(np.asarray(series, dtype=np.float32), lo, hi).astype(np.float32)
+    """
+    Units of the cubes -> [-1, 1], the formula of cond_stats.json (minmax_pm1). A value
+    still missing (temporal fill, see the module docstring) becomes 0: mid-scale, as in
+    the DiT dataloader.
+    """
+    out = minmax_pm1(np.asarray(series, dtype=np.float32), lo, hi).astype(np.float32)
+    return np.nan_to_num(out, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
 
 
 def denormalize(series: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:

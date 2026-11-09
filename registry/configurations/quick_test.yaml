@@ -44,6 +44,11 @@ preprocessing:
   dtype: float16
   drop_threshold: 0.5
   keep_empty_frame_cubes: false
+  # how the NaN of highresdynamic and mesodynamic are filled, in the preprocessing, the training and the test:
+  #   spatial  = mean of the 3x3 neighbours; a cube with an entirely missing image is dropped
+  #   temporal = mean of the adjacent instants (t+-1, then t+-2, then spatial, then 0), no cube dropped;
+  #              the folder gets the suffix _temporal (see src/dataset/nan_fill.py)
+  nan_options: spatial
   drop_static_nan_frac: null
   range_sample: 256
   workers: 4
@@ -60,7 +65,9 @@ autoencoder:
   block_out_channels: [32, 64, 128]
   layers_per_block: 2
   norm_num_groups: 32
-  latent_channels: 4
+  latent_channels: 4          # shape of the latent, vae and mae: latent_channels x (resize / down_ratio)^2
+  down_ratio: 4               # spatial compression. vae: 2 ** (len(block_out_channels) - 1); mae: the patch_size
+  type: vae                   # vae | mae (Masked Autoencoder, see the `autoencoder.mae` block of configuration_0.yaml)
   # name in paths.checkpoints_dir of the VAE that phase 2 loads by default
   # (copied there by hand from a run's checkpoints/best.pt)
   save_path: vae_s2_T${.T}_best.pth
@@ -93,6 +100,17 @@ diffusion:
   disable_first_stage_autocast: true
   loss_pixels: all            # pixels of the diffusion loss: all (every pixel) | valid (only the cloud-free ones of the target frames, same rule as the ENS: ens.cloud_prob_threshold / cloud_prob_scale)
   save_best_by: rmse         # epoch kept as checkpoints/best: rmse (lowest val latter_rmse) | loss (lowest val loss, same draws at every validation) | ens (highest val ENS, needs ens.enabled)
+  # Weather (meso_condition_image) the DiT is conditioned on for the frames to predict, in the
+  # training, in the validation and in the inference (inference_visualization.py,
+  # evaluate_ens.py, which can override it with --weather-source / --weather-checkpoint):
+  #   ground_truth: the weather observed in the cube, also for the predicted frames
+  #   condition:    the forecast of a Condition Predictor (Mamba, section `condition`), made
+  #                 from the observed weather of the 10 context frames. It needs
+  #                 data.params.meso_agg = condition.meso_agg (mean), the same dataset and the same
+  #                 frames and cells; extreme / seasonal run only with test_eval.long_window: false
+  weather:
+    source: ground_truth      # ground_truth | condition
+    condition_path: null      # best.pt of a condition run, or latest; null = condition.pretrained_path
   input_key: imgs
   log_keys: [txt]
   # outputs_dir is derived: ${paths.outputs_dir}/diffusion (one folder per run)
@@ -138,15 +156,17 @@ diffusion:
             param1: true
 
   first_stage_config:
-    type: vae
-    # params (latent_channels, block_out_channels, layers_per_block,
-    # norm_num_groups) sono DERIVATI dalla sezione autoencoder: e' la stessa
-    # architettura con cui la fase 1 ha addestrato il VAE, quindi non si
-    # riscrive qui.
-    # latest = best.pt of the most recent autoencoder run trained on this
-    # dataset (same dataset id) at this resolution. Or an explicit path, e.g.
-    # registry/outputs/autoencoder/<run>/checkpoints/best.pt
+    # type and params are DERIVED from the `autoencoder` section (autoencoder.type, latent_channels,
+    # down_ratio, block_out_channels... or autoencoder.mae.*): the same autoencoder phase 1 trained.
+    # Where the weights come from, in order of precedence:
+    #   pretrained_path: a best.pt or the folder of an autoencoder run. That run decides the type and
+    #                    the params, whatever the `autoencoder` section says
+    #   project_name:    the latest completed autoencoder run launched with that --project_name
+    #   latest (default): the latest completed run with the SAME autoencoder as the `autoencoder` section,
+    #                    trained on this dataset (same dataset id) at this resolution. A MAE counts once
+    #                    finetuned.
     pretrained_path: latest
+    # project_name: null
   denoiser_config:
     target: sgm.modules.diffusionmodules.denoiser.DiscreteDenoiser
     params:

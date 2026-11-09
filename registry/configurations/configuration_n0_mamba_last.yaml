@@ -1,0 +1,306 @@
+# Config del diffusion dif_v3_m5_all_cm (stesso contenuto del suo artifacts/config.yaml) con una sola
+# differenza di sostanza: il meteo dei 20 frame da predire e' la PREVISIONE di Mamba, non la ground truth
+# (diffusion.weather, piu' sotto). Tutto il resto -- rete, VAE, normalizzazione dei latenti, sampler,
+# dataset n0_s0, data.params.meso_agg: last -- e' quello con cui il DiT e' stato addestrato.
+#
+# Come si usa per valutare il DiT con Mamba (su WSL: S_Mamba gira solo li'):
+#   1. copia questo file come artifacts/config.yaml della copia del run (registry/outputs/diffusion/
+#      dif_v3_m5_all_cm_mamba/), accanto a checkpoints/best-latter_rmse/;
+#   2. python src/scripts/evaluate_ens.py --model dif_v3_m5_all_cm_mamba --checkpoint best-latter_rmse \
+#          --split iid ood --num-samples 5
+#      (nessun flag sul meteo: lo dice questo config; i flag --weather-source / --weather-checkpoint,
+#      se dati, lo scavalcano).
+#
+# Serve un Mamba addestrato con meso_agg = last su n0_s0, perche' questo DiT legge meso_agg = last: un
+# Mamba con mean viene rifiutato da load_condition_predictor (il meteo di un frame, il giorno della foto
+# contro la media dei 5 giorni, e la sua scala di normalizzazione sono diversi). Lo si addestra con
+# questo stesso file (la sezione `condition` qui sotto):
+#   python src/scripts/run_condition_train.py --cfgdir configuration_n0_mamba_last.yaml
+# diffusion.weather.condition_path e' `latest`: dopo il training sceglie da solo il nuovo Mamba, senza
+# modificare il config.
+
+run:
+  project_name: dif_v3_m5_all_cm_mamba
+  cfgdir: []
+  seed: 42
+  resume_from_checkpoint: null
+  val_num_samples: 3
+  validate_only: false
+  scale_lr: false
+  allow_tf32: true
+  set: []
+  show_debug_log: false
+paths:
+  raw_dir: data/raw/train
+  preprocessed_dir: data/preprocessed/${preprocessing.name}
+  checkpoints_dir: registry/checkpoints
+  outputs_dir: registry/outputs
+preprocessing:
+  name: n${.limit}_s${.seed}
+  raw_dir: ${paths.raw_dir}
+  limit: 0
+  limit_after_drop: true
+  val_frac: 0.1
+  seed: 0
+  times:
+  - 10
+  check_frames: ${data.params.T}
+  n_bands: ${data.params.n_channels}
+  dtype: float16
+  drop_threshold: 0.5
+  keep_empty_frame_cubes: false
+  # how the NaN of highresdynamic and mesodynamic are filled, in the preprocessing, the training and the test:
+  #   spatial  = mean of the 3x3 neighbours; a cube with an entirely missing image is dropped
+  #   temporal = mean of the adjacent instants (t+-1, then t+-2, then spatial, then 0), no cube dropped;
+  #              the folder gets the suffix _temporal (see src/dataset/nan_fill.py)
+  # n0_s0 and dif_v3_m5_all_cm were made with spatial (the option did not exist yet): do not change it
+  # here, with temporal the dataset would be n0_s0_temporal, another one, and the DiT would read other data.
+  nan_options: spatial
+  drop_static_nan_frac: null
+  range_sample: 256
+  workers: 8
+  chunk: 128
+autoencoder:
+  preprocessed_dir: ${paths.preprocessed_dir}
+  T: 10
+  train_npy: ${.preprocessed_dir}/train_T${.T}.npy
+  val_npy: ${.preprocessed_dir}/val_T${.T}.npy
+  manifest: ${.preprocessed_dir}/manifest.json
+  dataset_json: ${.preprocessed_dir}/dataset.json
+  image_size: ${data.params.resize}
+  batch_size: 32
+  num_workers: 4
+  num_epochs: 100
+  lr: 0.001
+  block_out_channels:
+  - 64
+  - 128
+  - 256
+  layers_per_block: 2
+  norm_num_groups: 32
+  latent_channels: 4
+  outputs_dir: ${paths.outputs_dir}/autoencoder
+  save_path: vae_s2_T${.T}_best.pth
+  save_checkpoints: true
+  resume_from: null
+  n_recon_examples: 8
+  examples_every: 5
+  grad_clip_norm: 1.0
+  weight_decay: 0.0001
+  save_best_by: loss
+  lr_scheduler_factor: 0.5
+  lr_scheduler_patience: 5
+  early_stopping_patience: 15
+  early_stopping_min_delta: 0.0
+  data_range: 2.0
+  scale_factor_batches: 50
+  prefetch_factor: 2
+  persistent_workers: true
+# Condition Predictor (Mamba). Qui conta solo se si ADDESTRA un Mamba con questo file
+# (run_condition_train.py): meso_agg deve essere quello che legge il DiT, cioe' last. Per valutare il
+# DiT con un Mamba gia' addestrato non viene usata: contano diffusion.weather e il checkpoint stesso.
+condition:
+  meso_agg: last
+diffusion:
+  scale_factor: 0.091269
+  latent_normalization: scale
+  shift_factor: null
+  channel_shift_factors: null
+  channel_scale_factors: null
+  disable_first_stage_autocast: true
+  loss_pixels: valid
+  save_best_by: rmse
+  input_key: imgs
+  img_log_step_inteval: 1000000
+  log_keys:
+  - txt
+  # Meteo (meso_condition_image) dei frame da predire: ground_truth = quello osservato nel cubo
+  # (com'e' stato addestrato il DiT), condition = la previsione del Condition Predictor (Mamba) fatta dai
+  # 10 frame di contesto. Il contesto e' sempre osservato. Le statistiche di normalizzazione del meteo
+  # (min/max) restano quelle di cond_stats.json del dataset: il Mamba deve averle uguali (controllato).
+  weather:
+    source: condition
+    # latest = il best.pt dell'ultimo run di Mamba COMPLETATO su n0_s0 che legge il meteo come questo DiT
+    # (meso_agg last, 10 -> 20 frame, stessa normalizzazione e stesso riempimento dei NaN): i Mamba
+    # addestrati con mean vengono saltati. Non va cambiato dopo il training di un nuovo Mamba. Per fissarne
+    # uno: registry/outputs/condition/<run>/checkpoints/best.pt (relativo alla root del progetto).
+    condition_path: latest
+  network_config:
+    target: sgm.modules.diffusionmodules.models.DiT.DiT
+    params:
+      depth: 12
+      hidden_size: 768
+      patch_size: 2
+      num_heads: 12
+      learn_sigma: false
+      use_checkpoint: true
+      in_channels: ${diffusion.first_stage_config.params.latent_channels}
+      vae_down_ratio: ${first_stage_down_ratio:${diffusion.first_stage_config}}
+      input_size: ${floordiv:${data.params.resize},${.vae_down_ratio}}
+      noise_image_num: ${data.params.noise_image_num}
+      image_time_length: ${data.params.T}
+      climate_channel: ${data.params.meso_channels}
+      static_channel: 1
+      time_embed_repeat: interleave
+      temporal_module_kwargs:
+        num_attention_heads: 6
+        attention_block_types:
+        - Temporal_Self
+        temporal_position_encoding: true
+        temporal_position_encoding_max_len: 31
+        temporal_attention_dim_div: 1
+        zero_initialize: true
+        gradient_checkpoint: true
+  network_wrapper: sgm.modules.diffusionmodules.wrappers.DiTWrapper
+  compile_model: false
+  conditioner_config:
+    target: sgm.modules.GeneralConditioner
+    params:
+      emb_models:
+      - is_trainable: true
+        input_key: meso_condition_image
+        ucg_rate: 0.1
+        target: sgm.modules.encoders.modules.Identify_Mapping
+        params:
+          param1: true
+      - is_trainable: true
+        input_key: highres_condition_image
+        ucg_rate: 0.1
+        target: sgm.modules.encoders.modules.Identify_Mapping
+        params:
+          param1: true
+  first_stage_config:
+    type: vae
+    pretrained_path: registry/checkpoints/best_latent4.pt
+    params:
+      in_channels: ${data.params.n_channels}
+      out_channels: ${.in_channels}
+      latent_channels: ${autoencoder.latent_channels}
+      block_out_channels: ${autoencoder.block_out_channels}
+      layers_per_block: ${autoencoder.layers_per_block}
+      norm_num_groups: ${autoencoder.norm_num_groups}
+      image_size: ${data.params.resize}
+  denoiser_config:
+    target: sgm.modules.diffusionmodules.denoiser.DiscreteDenoiser
+    params:
+      num_idx: 1000
+      weighting_config:
+        target: sgm.modules.diffusionmodules.denoiser_weighting.MinSNRWeight
+        params:
+          gamma: 5.0
+          mode: max
+      scaling_config:
+        target: sgm.modules.diffusionmodules.denoiser_scaling.EpsScaling
+      discretization_config:
+        target: sgm.modules.diffusionmodules.discretizer.LegacyDDPMDiscretization
+  loss_fn_config:
+    target: sgm.modules.diffusionmodules.loss.StandardDiffusionLoss
+    params:
+      noise_image_num: ${data.params.noise_image_num}
+      past_weight: 0.1
+      sigma_sampler_config:
+        target: sgm.modules.diffusionmodules.sigma_sampling.DiscreteSampling
+        params:
+          num_idx: 1000
+          discretization_config:
+            target: sgm.modules.diffusionmodules.discretizer.LegacyDDPMDiscretization
+  sampler_config:
+    target: sgm.modules.diffusionmodules.sampling.EulerEDMSampler
+    params:
+      num_steps: 10
+      discretization_config:
+        target: sgm.modules.diffusionmodules.discretizer.LegacyDDPMDiscretization
+      guider_config:
+        target: sgm.modules.diffusionmodules.guiders.VanillaCFG
+        params:
+          scale: 2.0
+  outputs_dir: ${paths.outputs_dir}/diffusion
+  n_forecast_examples: 4
+data:
+  target: src.dataset.dataloader_s2_dif.S2TemporalDataModule
+  params:
+    data_root: ${paths.raw_dir}
+    dataset_json: ${paths.preprocessed_dir}/dataset.json
+    stats_json: ${paths.preprocessed_dir}/stats.json
+    stats_time_key: '10'
+    cond_stats_json: ${paths.preprocessed_dir}/cond_stats.json
+    T: 30
+    noise_image_num: 20
+    n_channels: 4
+    resize: 128
+    meso_channels: 5
+    meso_steps_per_frame: 5
+    meso_center_crop: 2
+    meso_agg: last
+    meso_time_span: all
+    batch_size: 4
+    num_workers: 4
+    shuffle: true
+    do_hflip: true
+    stats_workers: 0
+    dtype: float16
+accelerate:
+  gradient_accumulation_steps: 1
+  mixed_precision: bf16
+  weight_dtype: float32
+  num_train_epochs: 80
+  max_train_steps: 53010
+  learning_rate: 0.0002
+  learning_rate_base_batch_size: 16
+  max_grad_norm: 1.0
+  optimizer:
+    target: torch.optim.AdamW
+    params:
+      betas: ${tuple:0.9, 0.999}
+      weight_decay: 0.01
+      eps: 1.0e-08
+  lr_scheduler: constant
+  lr_warmup_steps: 500
+  checkpointing_epochs: false
+  checkpointing_steps: 1000
+  checkpointing_steps_list:
+  - 2500
+  - 5000
+  - 10000
+  - 20000
+  - 40000
+  - 80000
+  - 160000
+  - 320000
+  - 640000
+  checkpoints_total_limit: 50
+  logging_steps: 500
+  validate_epoch_interval: 10
+  validate_batch_num: 10000
+ens:
+  enabled: true
+  validation: true
+  train: false
+  train_cubes: 100
+  train_every_epochs: 1
+  train_fixed_subset: true
+  scoring: fast
+  ssim_data_range: 2.0
+  cloud_mask: true
+  cloud_prob_threshold: 0.2
+  cloud_prob_scale: 100.0
+test_eval:
+  enabled: true
+  splits:
+  - iid
+  - ood
+  - extreme
+  - seasonal
+  checkpoint: best
+  num_samples: null
+  subset: 2000
+  export_cubes: 10
+  seed: 42
+wandb:
+  enabled: false
+  project: REEP
+  entity: null
+  mode: online
+  tags: []
+  upload_files: true
+  log_images: true

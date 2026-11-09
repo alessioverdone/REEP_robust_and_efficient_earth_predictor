@@ -78,7 +78,7 @@ def test_autoregressive_chain_feeds_the_last_predicted_frames(monkeypatch):
     cfg = SimpleNamespace(diffusion=SimpleNamespace(
         input_key="imgs", loss_fn_config=SimpleNamespace(params=SimpleNamespace(past_weight=0.1))))
     bundle = SimpleNamespace(cfg=cfg, model=None, conditioner=None, first_stage_model=None,
-                             sampler=None, denoiser=None)
+                             sampler=None, denoiser=None, weather=None)
     plan = ens.autoregressive_plan(20, 40, 10, 20)
     imgs = torch.arange(60.0).view(1, 60, 1, 1, 1).expand(2, 60, 1, 2, 2).clone()
     meso = torch.arange(60.0).view(1, 60, 1).expand(2, 60, 5).clone()
@@ -99,6 +99,84 @@ def test_autoregressive_chain_feeds_the_last_predicted_frames(monkeypatch):
     assert torch.equal(calls[3][0][0, :, 0, 0, 0], torch.arange(10.0, 20.0) + 200.0)
     assert torch.equal(preds[0][0, :20, 0, 0, 0], torch.arange(20.0) + 100.0)
     assert torch.equal(preds[0][0, 20:, 0, 0, 0], torch.arange(20.0) + 300.0)
+
+
+class FakeWeather(torch.nn.Module):
+    """Stand-in for the Condition Predictor: the observed context, -1 for the 20 predicted frames."""
+
+    def __init__(self):
+        super().__init__()
+        self.anchor = torch.nn.Parameter(torch.zeros(1))        # apply_weather reads the device from it
+
+    def forward(self, meso):
+        out = meso.clone()
+        out[:, 10:] = -1.0
+        return out
+
+
+def test_autoregressive_chain_forecasts_the_weather_of_every_block(monkeypatch):
+    """With a predictor each block reads the observed weather of its context and a forecast after it."""
+    from src.model import diffusion_utils as du
+
+    seen = []
+
+    def fake_sample(batch, context, model, conditioner, first_stage, sampler, denoiser, cfg,
+                    noise_image_num, past_weight, n_samples=1):
+        seen.append(batch["meso_condition_image"].clone())
+        b, _, c, h, w = context.shape
+        return [torch.zeros(b, noise_image_num, c, h, w) for _ in range(n_samples)]
+
+    monkeypatch.setattr(du, "sample_forecast", fake_sample)
+    cfg = SimpleNamespace(diffusion=SimpleNamespace(
+        input_key="imgs", loss_fn_config=SimpleNamespace(params=SimpleNamespace(past_weight=0.1))))
+    bundle = SimpleNamespace(cfg=cfg, model=None, conditioner=None, first_stage_model=None,
+                             sampler=None, denoiser=None, weather=FakeWeather())
+    plan = ens.autoregressive_plan(20, 40, 10, 20)
+    meso = torch.arange(60.0).view(1, 60, 1).expand(2, 60, 5).clone()
+    batch = {"imgs": torch.zeros(2, 60, 1, 2, 2), "meso_condition_image": meso}
+
+    ens.predict_autoregressive(batch, bundle, plan, n_samples=1)
+
+    assert len(seen) == 2
+    for k, window in enumerate(seen):
+        start = plan.start(k)
+        assert torch.equal(window[0, :10, 0], torch.arange(float(start), start + 10.0))   # observed context
+        assert torch.all(window[:, 10:] == -1.0)                                            # forecast
+    assert torch.equal(batch["meso_condition_image"], meso)        # the batch of the dataset is untouched
+
+
+def test_predict_pixels_uses_the_weather_of_the_bundle(monkeypatch):
+    from src.model import diffusion_utils as du
+
+    seen = []
+
+    def fake_sample(batch, context, *args, **kwargs):
+        seen.append(batch["meso_condition_image"].clone())
+        return [torch.zeros(context.shape[0], 20, *context.shape[2:])]
+
+    monkeypatch.setattr(du, "sample_forecast", fake_sample)
+    cfg = SimpleNamespace(diffusion=SimpleNamespace(
+        input_key="imgs", loss_fn_config=SimpleNamespace(params=SimpleNamespace(past_weight=0.1))))
+    batch = {"imgs": torch.zeros(2, 30, 1, 2, 2), "meso_condition_image": torch.ones(2, 30, 5)}
+    for weather, future in ((None, 1.0), (FakeWeather(), -1.0)):
+        bundle = SimpleNamespace(cfg=cfg, model=None, conditioner=None, first_stage_model=None, sampler=None,
+                                 denoiser=None, mixed_precision="no", weather=weather)
+        ens.predict_pixels(batch, bundle, torch.device("cpu"), 20, 1)
+        assert torch.all(seen[-1][:, :10] == 1.0) and torch.all(seen[-1][:, 10:] == future)
+
+
+def test_the_command_line_overrides_the_weather_of_the_run():
+    from src.config import CONFIGS_DIR, load_config
+
+    args = ens.parse_args(["--model", "x", "--split", "iid"])
+    assert args.weather_source == "config" and args.weather_checkpoint is None
+    cfg = load_config(CONFIGS_DIR / "quick_test.yaml")
+    ens.viz.override_weather(cfg, args.weather_source, args.weather_checkpoint)
+    assert cfg.diffusion.weather.source == "ground_truth"          # what the run was trained with
+    args = ens.parse_args(["--model", "x", "--split", "iid", "--weather-source", "condition",
+                           "--weather-checkpoint", "mamba/best.pt"])
+    ens.viz.override_weather(cfg, args.weather_source, args.weather_checkpoint)
+    assert cfg.diffusion.weather.source == "condition" and cfg.diffusion.weather.condition_path == "mamba/best.pt"
 
 
 # ======================== cubes read from two files ==========================

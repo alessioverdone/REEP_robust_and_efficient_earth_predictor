@@ -19,7 +19,17 @@ riflettanza [0, 1]:
 Il clamp fa si' che la scala non si stringa mai sotto [0, 1]: i quantili
 possono solo allargarla, quando una banda ha code oltre quel range.
 
-Selezione dei cubi. Un minicubo viene scartato *per intero* se contiene almeno
+preprocessing.nan_options sceglie come si riempiono i valori mancanti (stessa
+logica nel dataloader di training e di test, vedi src/dataset/nan_fill.py):
+"spatial" (default) e' quello descritto qui sotto; con "temporal" nessun cubo e'
+scartato per immagini interamente mancanti (highresdynamic e mesodynamic), perche'
+un valore mancante prende la media dello stesso valore agli istanti adiacenti
+(t+-1, poi t+-2, mai attraverso il confine contesto / target, poi la media
+spaziale, poi 0 dopo la normalizzazione). Resta scartato il cubo con mesodynamic
+illeggibile; il keep_map degli istanti e' invariato. La cartella di output prende
+il suffisso _temporal.
+
+Selezione dei cubi (nan_options = spatial). Un minicubo viene scartato *per intero* se contiene almeno
 una immagine interamente mancante, cioe' una slice 2D (banda, istante) senza
 nemmeno un valore finito. Il controllo vale sia per highresdynamic (sulle bande
 effettivamente usate) sia per mesodynamic (su tutte e 5 le variabili, sui giorni
@@ -112,6 +122,7 @@ from numpy.lib.format import open_memmap
 from omegaconf import OmegaConf
 
 from src.dataset.dataloader_s2_dif import ensure_condition_stats
+from src.dataset.nan_fill import SPATIAL, TEMPORAL, fill_highres
 from src.config import load_config, resolve_config_path, save_config, use_project_dir
 from src.dataset.dataset_info import compute_dataset_id, dataset_info_path, write_dataset_info
 
@@ -489,7 +500,7 @@ def hist_chunk(
     frames of every cube, and an empty image there would reach it unchecked.
     """
     (paths, times, n_bands, accumulate, edge_lo, edge_hi, drop_thr,
-     drop_cube_on_empty, static_nan_thr, check_frames) = task
+     drop_cube_on_empty, static_nan_thr, check_frames, nan_options) = task
     t_max = max(max(times), check_frames)
 
     hists = {t: np.zeros((n_bands, HIST_BINS), dtype=np.int64) for t in times}
@@ -580,7 +591,11 @@ def hist_chunk(
         # da un cubo scartato si vede l'intero quadro; cube_drops attribuisce
         # invece lo scarto al primo, per avere contatori che sommano al totale.
         reasons: List[Tuple[str, str]] = []
-        if drop_cube_on_empty:
+        #
+        # Con nan_options="temporal" le immagini vuote non sono un motivo di
+        # scarto (le riempie la media degli istanti adiacenti, come al test), ma
+        # un cubo senza mesodynamic leggibile non ha niente da riempire.
+        if drop_cube_on_empty and nan_options == SPATIAL:
             if n_empty_hr:
                 reasons.append((
                     "empty_highres",
@@ -593,6 +608,8 @@ def hist_chunk(
                     "empty_meso",
                     f"{n_empty_meso} immagini di {MESO_KEY} interamente mancanti",
                 ))
+        elif nan_options == TEMPORAL and meso_empty is None:
+            reasons.append(("no_meso", meso_reason))
 
         # highresstatic non e' un criterio di scarto per default: e' il DEM, non
         # ha asse temporale e i suoi buchi sono riempibili con la media della
@@ -801,9 +818,15 @@ def init_writer(
     lo: List[float],
     hi: List[float],
     dtype: str,
+    nan_options: str = SPATIAL,
+    n_context: int = 0,
+    n_read: int = 0,
 ) -> None:
     """Inizializzatore del pool: apre il memmap una volta per worker."""
     _W["out"] = np.load(out_path, mmap_mode="r+")
+    _W["nan_options"] = nan_options
+    _W["n_context"] = n_context
+    _W["n_read"] = n_read
     _W["T"] = n_time
     _W["n_bands"] = n_bands
     _W["lo"] = np.asarray(lo, dtype=np.float32).reshape(1, n_bands, 1, 1)
@@ -827,7 +850,8 @@ def write_chunk(
 
     n_clipped = 0
     n_written = 0
-    fill = {"slices": 0, "pixels": 0, "unfixable": 0}
+    fill: Dict[str, int] = {}
+    temporal = _W["nan_options"] == TEMPORAL
 
     r = row0
     for p, frames in items:
@@ -836,11 +860,22 @@ def write_chunk(
 
         hd = read_cube(Path(p))
 
-        x = hd[:, :, :n_bands, frames].astype(np.float32)  # (H, W, B, k)
-        x = np.ascontiguousarray(np.transpose(x, (3, 2, 0, 1)))  # (k, B, H, W)
+        if temporal:
+            # The neighbours of a frame are the adjacent frames of the cube, kept or
+            # not: the same window the DiT dataloader fills (n_read = check_frames
+            # frames, context [0, n_context)), then only the kept frames are written.
+            n_read = min(max(_W["n_read"], max(frames) + 1), hd.shape[3])
+            x = hd[:, :, :n_bands, :n_read].astype(np.float32)        # (H, W, B, n_read)
+            x = np.ascontiguousarray(np.transpose(x, (3, 2, 0, 1)))   # (n_read, B, H, W)
+            stats = fill_highres(x, _W["n_context"], TEMPORAL)
+            x = np.ascontiguousarray(x[frames])                       # (k, B, H, W)
+        else:
+            x = hd[:, :, :n_bands, frames].astype(np.float32)  # (H, W, B, k)
+            x = np.ascontiguousarray(np.transpose(x, (3, 2, 0, 1)))  # (k, B, H, W)
+            stats = fill_spatial(x)
 
-        for key, v in fill_spatial(x).items():
-            fill[key] += v
+        for key, v in stats.items():
+            fill[key] = fill.get(key, 0) + v
 
         x = 2.0 * (x - _W["lo"]) / _W["scale"] - 1.0
 
@@ -875,6 +910,7 @@ def compute_stats(
     drop_cube_on_empty: bool = True,
     static_nan_thr: Optional[float] = None,
     check_frames: int = 0,
+    nan_options: str = SPATIAL,
 ) -> Tuple[
     Dict, List[Path], List[Path], List[Tuple[str, str]],
     Dict[str, List[int]], Dict[str, int], Dict[str, int], Dict,
@@ -887,12 +923,12 @@ def compute_stats(
     """
     tasks = [
         (c, times, n_bands, True, edge_lo, edge_hi, drop_thr, drop_cube_on_empty,
-         static_nan_thr, check_frames)
+         static_nan_thr, check_frames, nan_options)
         for c in chunked([str(f) for f in files], chunk)
     ]
     tasks += [
         (c, times, n_bands, False, edge_lo, edge_hi, drop_thr, drop_cube_on_empty,
-         static_nan_thr, check_frames)
+         static_nan_thr, check_frames, nan_options)
         for c in chunked([str(f) for f in val_files], chunk)
     ]
 
@@ -935,7 +971,12 @@ def compute_stats(
 
     logger.info(f"  cubi esaminati: {n_cubes_in}")
     logger.info("    scarti attribuiti al primo criterio che scatta:")
-    if drop_cube_on_empty:
+    if nan_options == TEMPORAL:
+        logger.info(
+            f"    nan_options=temporal: le immagini vuote non scartano il cubo, le "
+            f"riempiono gli istanti adiacenti"
+        )
+    elif drop_cube_on_empty:
         logger.info(
             f"    scartati, immagini vuote in {ARRAY_KEY} : {cube_drops['empty_highres']} "
             f"({cube_drops['empty_highres'] / max(n_cubes_in, 1):.2%})"
@@ -944,10 +985,10 @@ def compute_stats(
             f"    scartati, immagini vuote in {MESO_KEY}   : {cube_drops['empty_meso']} "
             f"({cube_drops['empty_meso'] / max(n_cubes_in, 1):.2%})"
         )
-        if cube_drops["no_meso"]:
-            logger.info(
-                f"    scartati, {MESO_KEY} assente o illeggibile: {cube_drops['no_meso']}"
-            )
+    if cube_drops["no_meso"]:
+        logger.info(
+            f"    scartati, {MESO_KEY} assente o illeggibile: {cube_drops['no_meso']}"
+        )
     if static_nan_thr is not None:
         logger.info(
             f"    scartati, {STATIC_KEY} con > {static_nan_thr:.0%} di mancanti: "
@@ -1020,6 +1061,9 @@ def write_split(
     keep_map: Dict[str, List[int]],
     workers: int,
     chunk: int,
+    nan_options: str = SPATIAL,
+    n_context: int = 0,
+    n_read: int = 0,
 ) -> Dict:
     # Gli istanti tenuti sono quelli selezionati nel primo passaggio, ristretti
     # alla finestra [0, n_time). Il numero di righe per cubo e' variabile.
@@ -1053,36 +1097,44 @@ def write_split(
 
     total_written = 0
     total_clipped = 0
-    fill = {"slices": 0, "pixels": 0, "unfixable": 0}
+    fill: Dict[str, int] = {}
     t0 = time.time()
 
     with mp.Pool(
         processes=workers,
         initializer=init_writer,
-        initargs=(str(out_path), n_time, n_bands, lo, hi, dtype),
+        initargs=(str(out_path), n_time, n_bands, lo, hi, dtype,
+                  nan_options, n_context, n_read),
     ) as pool:
         for i, (w, c, f) in enumerate(pool.imap_unordered(write_chunk, tasks), start=1):
             total_written += w
             total_clipped += c
             for key, v in f.items():
-                fill[key] += v
+                fill[key] = fill.get(key, 0) + v
             log_progress(i, len(tasks), t0, f"scrittura {name}")
 
     denom = max(total_written * n_bands * 128 * 128, 1)
     frac_clipped = total_clipped / denom
     logger.info(f"[{name}] righe scritte: {total_written} | saturati: {frac_clipped:.2%}")
-    logger.info(
-        f"[{name}] riempimento spaziale 3x3: {fill['pixels']} pixel "
-        f"su {fill['slices']} slice"
-        + (f" | NON riempibili: {fill['unfixable']}" if fill["unfixable"] else "")
-    )
-    if fill["unfixable"]:
-        # Con il filtro sui cubi attivo non dovrebbe piu' succedere: una slice
-        # non riempibile e' una immagine senza nemmeno un pixel valido.
-        logger.warning(
-            f"[{name}] {fill['unfixable']} valori non riempibili azzerati: "
-            f"e' stato usato --keep-empty-frame-cubes?"
+    if nan_options == TEMPORAL:
+        logger.info(
+            f"[{name}] riempimento temporale: {fill.get('missing', 0)} valori mancanti | "
+            f"da t+-1: {fill.get('distance_1', 0)} | da t+-2: {fill.get('distance_2', 0)} | "
+            f"poi spaziale 3x3 / azzerati: {fill.get('unfixable', 0)} non riempibili"
         )
+    else:
+        logger.info(
+            f"[{name}] riempimento spaziale 3x3: {fill.get('pixels', 0)} pixel "
+            f"su {fill.get('slices', 0)} slice"
+            + (f" | NON riempibili: {fill['unfixable']}" if fill.get("unfixable") else "")
+        )
+        if fill.get("unfixable"):
+            # Con il filtro sui cubi attivo non dovrebbe piu' succedere: una slice
+            # non riempibile e' una immagine senza nemmeno un pixel valido.
+            logger.warning(
+                f"[{name}] {fill['unfixable']} valori non riempibili azzerati: "
+                f"e' stato usato --keep-empty-frame-cubes?"
+            )
 
     if total_written != n_rows:
         raise RuntimeError(
@@ -1097,7 +1149,8 @@ def write_split(
         "n_time": n_time,
         "n_rows_dropped": int(n_full - n_rows),
         "frac_clipped": float(frac_clipped),
-        "spatial_fill": fill,
+        "nan_options": nan_options,
+        ("temporal_fill" if nan_options == TEMPORAL else "spatial_fill"): fill,
         "cubes": [{"path": p, "frames": fr} for p, fr in items],
     }
 
@@ -1110,7 +1163,8 @@ def check_cubes(files: Sequence[Path],
                 drop_cube_on_empty: bool,
                 static_nan_thr: Optional[float],
                 workers: int,
-                chunk: int) -> Tuple[set, List[Tuple[str, str]]]:
+                chunk: int,
+                nan_options: str = SPATIAL) -> Tuple[set, List[Tuple[str, str]]]:
     """
     Only the drop decision of the first pass, without histograms: which of
     `files` survive the checks. Used to choose the cubes when
@@ -1121,7 +1175,7 @@ def check_cubes(files: Sequence[Path],
     dummy = np.zeros(n_bands)
     tasks = [
         (c, times, n_bands, False, dummy, dummy, drop_thr, drop_cube_on_empty,
-         static_nan_thr, check_frames)
+         static_nan_thr, check_frames, nan_options)
         for c in chunked([str(f) for f in files], chunk)
     ]
     ok: set = set()
@@ -1182,7 +1236,8 @@ def select_cubes(files: List[Path],
                                   drop_cube_on_empty,
                                   pre.drop_static_nan_frac,
                                   pre.workers,
-                                  pre.chunk)
+                                  pre.chunk,
+                                  pre.nan_options)
         for f in todo:
             checked[str(f)] = str(f) in ok
         skipped.extend(dropped)
@@ -1280,7 +1335,11 @@ def main() -> None:
                 resolve=True)
 
     times = sorted(set(pre.times))
-    drop_cube_on_empty = not pre.keep_empty_frame_cubes
+    nan_options = pre.nan_options
+    temporal = nan_options == TEMPORAL
+    # with the temporal fill an empty image never drops the cube (keep_empty_frame_cubes
+    # is a spatial-only option)
+    drop_cube_on_empty = not pre.keep_empty_frame_cubes and not temporal
 
     files = list_cubes(raw_dir)
     if not files:
@@ -1311,6 +1370,13 @@ def main() -> None:
     logger.info(f"Bande        : prime {pre.n_bands}")
     logger.info(f"Output dtype : {pre.dtype}")
     logger.info(f"Scarto se    : > {pre.drop_threshold:.0%} di valori mancanti nell'istante")
+    logger.info(f"Valori NaN   : nan_options={nan_options} "
+                + ("(media degli istanti adiacenti t+-1, poi t+-2, poi spaziale; contesto "
+                   f"[0, {pre.n_context}) e target separati)" if temporal
+                   else "(media spaziale 3x3)"))
+    if temporal and pre.keep_empty_frame_cubes:
+        logger.info("  keep_empty_frame_cubes ignorato: con nan_options=temporal nessun "
+                    "cubo e' scartato per un'immagine vuota")
     logger.info(
         f"Cubo intero  : {'SCARTATO' if drop_cube_on_empty else 'tenuto'} se contiene una "
         f"immagine interamente mancante ({ARRAY_KEY} o {MESO_KEY})"
@@ -1342,6 +1408,7 @@ def main() -> None:
         drop_cube_on_empty=drop_cube_on_empty,
         static_nan_thr=pre.drop_static_nan_frac,
         check_frames=pre.check_frames,
+        nan_options=nan_options,
     )
     held = {str(f) for f in held_ok}
     val_ok = [f for f in val_files if str(f) in held]
@@ -1352,7 +1419,8 @@ def main() -> None:
     if not train_ok:
         raise SystemExit(
             "Nessun cubo di train sopravvissuto ai controlli: rilancia con "
-            "preprocessing.keep_empty_frame_cubes=true per vedere quanti ne toglie il filtro."
+            "preprocessing.keep_empty_frame_cubes=true (o preprocessing.nan_options=temporal) "
+            "per vedere quanti ne toglie il filtro."
         )
     if not val_ok:
         raise SystemExit(
@@ -1392,7 +1460,23 @@ def main() -> None:
         "drop_threshold": pre.drop_threshold,
         "drop_cube_on_empty_frame": drop_cube_on_empty,
         "drop_static_nan_frac": pre.drop_static_nan_frac,
+        "nan_options": nan_options,
+        "n_context": pre.n_context,
         "missing_policy": (
+            "nan_options=temporal: nessun cubo e' scartato per immagini interamente "
+            f"mancanti ({ARRAY_KEY}, {MESO_KEY}); {MESO_KEY} illeggibile scarta il cubo. "
+            "Un valore mancante prende la media dello stesso valore agli istanti t-1 e "
+            "t+1 dello stesso segmento (contesto/target), altrimenti t-2 e t+2 (meteo: "
+            "giorni adiacenti, per cella, prima della media delle celle centrali), "
+            "altrimenti la media spaziale (immagini: intorno 3x3; meteo: celle centrali "
+            "e poi tutta la griglia), altrimenti 0 dopo la normalizzazione. Istante "
+            "scartato dal keep_map se: frazione mancanti > drop_threshold, oppure tutti "
+            "uguali, oppure tutti > 1, oppure tutti < 0. "
+            + (f"{STATIC_KEY} scarta il cubo sopra "
+               f"{pre.drop_static_nan_frac:.0%} di mancanti."
+               if pre.drop_static_nan_frac is not None
+               else f"{STATIC_KEY} e' solo diagnosticata, non scarta.")
+        ) if temporal else (
             "CUBO scartato per intero se contiene almeno una immagine (slice 2D "
             f"banda x istante) interamente mancante, in {ARRAY_KEY} o in {MESO_KEY}. "
             "Nei cubi tenuti, istante scartato se: frazione mancanti > "
@@ -1434,7 +1518,9 @@ def main() -> None:
                            meso_center_crop=data.meso_center_crop,
                            meso_agg=data.meso_agg,
                            workers=pre.workers,
-                           force=True)
+                           force=True,
+                           n_context=pre.n_context,
+                           nan_options=nan_options)
 
     # --- spazio disco, ora che si conosce il numero reale di righe ----------
     splits = {"train": train_ok, "val": val_ok}
@@ -1465,6 +1551,9 @@ def main() -> None:
                 manifest[tag] = write_split(
                     tag, split_list, out_dir, t, pre.n_bands,
                     lo, hi, pre.dtype, keep_map, pre.workers, pre.chunk,
+                    nan_options=nan_options,
+                    n_context=pre.n_context,
+                    n_read=pre.check_frames,
                 )
         manifest_path = out_dir / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2))

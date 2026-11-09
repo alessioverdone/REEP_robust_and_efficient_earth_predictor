@@ -17,7 +17,8 @@ import yaml
 
 from src.config import CONFIGS_DIR, load_config
 from src.dataset.dataset_info import load_dataset_info
-from src.model.condition_utils import load_condition_checkpoint, load_condition_predictor
+from src.model.condition_utils import (apply_weather, load_condition_checkpoint, load_condition_predictor,
+                                       load_weather_source)
 from tests.conftest import run_script
 
 DEFAULT_YAML = CONFIGS_DIR / "configuration_0.yaml"
@@ -177,6 +178,81 @@ def test_phase_2_loads_the_latest_predictor(runs, earthnet, device):
     assert not any(p.requires_grad for p in predictor.parameters())
     predictor.train()
     assert not predictor.model.training                    # frozen also inside a module in train mode
+
+
+# ============================ diffusion.weather ============================
+
+def weather_cfg(earthnet, path, **extra):
+    """Config of a DiT that reads means, conditioned on the forecast of the predictor `path`."""
+    overrides = [*earthnet["overrides"], "data.params.meso_agg=mean", "diffusion.weather.source=condition",
+                 f"diffusion.weather.condition_path={path}", *(f"{k}={v}" for k, v in extra.items())]
+    return load_config(DEFAULT_YAML, overrides=overrides)
+
+
+def test_weather_ground_truth_is_the_default_and_changes_nothing(earthnet):
+    cfg = load_config(DEFAULT_YAML, overrides=earthnet["overrides"])
+    assert cfg.diffusion.weather.source == "ground_truth" and cfg.diffusion.weather.condition_path is None
+    assert load_weather_source(cfg) is None
+    batch = {"meso_condition_image": torch.rand(2, 30, 5)}
+    assert apply_weather(None, batch) is batch
+    with pytest.raises(ValueError, match="diffusion.weather.source"):
+        load_config(DEFAULT_YAML, overrides=[*earthnet["overrides"], "diffusion.weather.source=mamba"])
+
+
+def test_weather_condition_forecasts_the_future_and_keeps_the_context(runs, earthnet, device):
+    best = runs["S_Mamba"] / "checkpoints" / "best.pt"
+    cfg = weather_cfg(earthnet, best)
+    weather = load_weather_source(cfg, device)
+    assert weather.path == str(best) and weather.info["arch"] == "S_Mamba"
+    assert cfg.condition.pretrained_path == "latest"           # the condition section is not touched
+
+    meso = torch.rand(4, 30, 5, device=device) * 2 - 1
+    batch = {"meso_condition_image": meso, "imgs": torch.zeros(1)}
+    out = apply_weather(weather, batch)
+    assert out is not batch and out["imgs"] is batch["imgs"]   # a new dict, the rest shared
+    assert torch.equal(batch["meso_condition_image"], meso)    # the batch given is not modified
+    assert torch.equal(out["meso_condition_image"][:, :10], meso[:, :10])
+    assert not torch.equal(out["meso_condition_image"][:, 10:], meso[:, 10:])
+    # the dtype of the batch (bf16 in the training) is kept
+    low = apply_weather(weather, {"meso_condition_image": meso.bfloat16()})["meso_condition_image"]
+    assert low.dtype == torch.bfloat16
+    # under autocast too (the inference scripts call it inside it)
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+        assert apply_weather(weather, batch)["meso_condition_image"].dtype == meso.dtype
+
+
+def test_weather_latest_is_written_back_next_to_the_source(runs, earthnet, device):
+    cfg = weather_cfg(earthnet, "latest")
+    load_weather_source(cfg, device)
+    assert cfg.diffusion.weather.condition_path == str(runs["S_Mamba"] / "checkpoints" / "best.pt")
+    assert cfg.condition.pretrained_path == "latest"
+
+
+def test_weather_null_path_falls_back_on_the_condition_section(runs, earthnet, device):
+    best = runs["S_Mamba"] / "checkpoints" / "best.pt"
+    cfg = load_config(DEFAULT_YAML, overrides=[*earthnet["overrides"], "data.params.meso_agg=mean",
+                                               "diffusion.weather.source=condition",
+                                               f"condition.pretrained_path={best}"])
+    assert cfg.diffusion.weather.condition_path is None
+    assert load_weather_source(cfg, device).path == str(best)
+
+
+def test_weather_refuses_a_predictor_that_does_not_fit(runs, earthnet, device, tmp_path):
+    best = runs["S_Mamba"] / "checkpoints" / "best.pt"
+    with pytest.raises(RuntimeError, match="meso_agg"):         # the DiT reads last, the predictor was trained on means
+        load_weather_source(load_config(DEFAULT_YAML, overrides=[
+            *earthnet["overrides"], "diffusion.weather.source=condition",
+            f"diffusion.weather.condition_path={best}"]), device)
+    with pytest.raises(RuntimeError, match="frames"):           # the long window of extreme: 20 -> 40 frames
+        load_weather_source(weather_cfg(earthnet, best, **{
+            "data.params.T": 60, "data.params.noise_image_num": 40,
+            "diffusion.network_config.params.temporal_module_kwargs.temporal_position_encoding_max_len": 64}), device)
+    ckpt = torch.load(best, map_location="cpu", weights_only=False)
+    ckpt["series"]["nan_options"] = "temporal"                  # trained on another fill of the missing weather
+    other = tmp_path / "temporal.pt"
+    torch.save(ckpt, other)
+    with pytest.raises(RuntimeError, match="nan_options"):
+        load_weather_source(weather_cfg(earthnet, other), device)
 
 
 def test_baselines_use_the_observed_context(earthnet):

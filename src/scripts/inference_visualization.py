@@ -341,6 +341,40 @@ class DitBundle:
     first_stage_info: dict
     weight_dtype: torch.dtype
     mixed_precision: str
+    # frozen Condition Predictor when diffusion.weather.source = condition, else None
+    weather: Optional[torch.nn.Module] = None
+
+
+# --weather-source: what the run was trained with, or one of diffusion.weather.SOURCES
+WEATHER_FROM_CONFIG = "config"
+
+
+def override_weather(cfg, source: str, checkpoint: Optional[str]) -> None:
+    """
+    --weather-source / --weather-checkpoint: the weather of the run's config (what it
+    was trained with) unless the command line says otherwise, e.g. a DiT trained on the
+    observed weather evaluated on the forecast of a Mamba. cfg is modified in place.
+    """
+    weather = cfg.diffusion.weather
+    if source != WEATHER_FROM_CONFIG:
+        weather.source = source
+    if checkpoint is not None:
+        weather.condition_path = checkpoint
+        if weather.source == "ground_truth":
+            log.warning("--weather-checkpoint is ignored: the weather source is ground_truth")
+
+
+def add_weather_arguments(parser: argparse.ArgumentParser) -> None:
+    from src.config import WeatherCfg
+    parser.add_argument("--weather-source", choices=(WEATHER_FROM_CONFIG, *WeatherCfg.SOURCES),
+                        default=WEATHER_FROM_CONFIG,
+                        help="weather the DiT is conditioned on for the predicted frames: "
+                             "'ground_truth' (observed), 'condition' (forecast of a Condition "
+                             "Predictor, Mamba) or 'config' = what the run's config says "
+                             "(diffusion.weather.source)")
+    parser.add_argument("--weather-checkpoint", type=str, default=None,
+                        help="best.pt of the Condition Predictor, or 'latest'; default: "
+                             "diffusion.weather.condition_path of the run, then condition.pretrained_path")
 
 
 def load_dit(cfg, ckpt_dir: Path, device: torch.device) -> DitBundle:
@@ -385,14 +419,22 @@ def load_dit(cfg, ckpt_dir: Path, device: torch.device) -> DitBundle:
     for p in first_stage_model.parameters():
         p.requires_grad = False
 
+    # weather of the predicted frames: observed, or forecast by the Condition Predictor
+    from src.model.condition_utils import load_weather_source
+    weather = load_weather_source(cfg, device)
+    log.info(f"[weather] source={diffusion.weather.source}"
+             + (f" | predictor {weather.path}" if weather is not None else ""))
+
     return DitBundle(cfg, model, conditioner, denoiser, sampler, first_stage_model,
-                     first_stage_info, weight_dtype, mixed)
+                     first_stage_info, weight_dtype, mixed, weather)
 
 
 def load_ae(cfg, ckpt_path: Path, device: torch.device):
-    """L'AutoencoderKL descritto da cfg.autoencoder, con i pesi del checkpoint della fase 1."""
+    """L'autoencoder (VAE o MAE) descritto da cfg.autoencoder, con i pesi del checkpoint della fase 1."""
     auto = cfg.autoencoder
     n_bands = int(cfg.data.params.n_channels)
+    if auto.type == "mae":
+        return _load_mae_ae(cfg, ckpt_path, device)
     vae = get_vae(in_channels=n_bands,
                   out_channels=n_bands,
                   latent_channels=auto.latent_channels,
@@ -421,6 +463,30 @@ def load_ae(cfg, ckpt_path: Path, device: torch.device):
             "best_metric": ckpt.get("best_metric") if isinstance(ckpt, dict) else None,
             "save_best_by": ckpt.get("save_best_by") if isinstance(ckpt, dict) else None}
     return vae.to(device).eval(), info
+
+
+def _load_mae_ae(cfg, ckpt_path: Path, device: torch.device):
+    """Il MAE di cfg.autoencoder (wrapper con l'API dell'AutoencoderKL) con i pesi di ckpt_path."""
+    from src.model.mae.first_stage import load_mae_state_dict, new_mae_first_stage
+    from src.training.mae_training import mae_model_params
+
+    params = mae_model_params(cfg, int(cfg.data.params.n_channels))
+    params["use_checkpoint"] = False
+    model = new_mae_first_stage(params)
+    state, meta = load_mae_state_dict(ckpt_path)
+    try:
+        model.mae.load_state_dict(state)
+    except RuntimeError as err:
+        raise SystemExit(f"{ckpt_path} non combacia con il MAE del config: {err}") from err
+
+    trained_at = (meta.get("arch") or {}).get("image_size")
+    if trained_at is not None and int(trained_at) != int(cfg.data.params.resize):
+        raise SystemExit(f"{ckpt_path} e' stato addestrato a {trained_at}x{trained_at}, "
+                         f"ma il config dice data.params.resize={cfg.data.params.resize}")
+    info = {"epoch": meta.get("epoch"),
+            "best_metric": meta.get("best_metric"),
+            "save_best_by": meta.get("save_best_by")}
+    return model.to(device).eval(), info
 
 
 # ===========================================================================
@@ -458,6 +524,8 @@ def load_condition_stats(params) -> dict:
                                 ("meso_center_crop", params.meso_center_crop),
                                 ("meso_agg", params.meso_agg))
               if stats.get(k) != want]
+    if stats.get("nan_options", "spatial") != params.get("nan_options", "spatial"):
+        differ.append("nan_options")
     if differ or len(stats["meso"]["lo"]) != params.meso_channels:
         raise SystemExit(f"{path} e' stato calcolato con altri parametri ({differ or 'meso_channels'}): "
                          f"rilancia il training o `dataloader_s2_dif.py --compute-cond-stats`")
@@ -500,6 +568,9 @@ def build_eval_dataset(cfg, files: Sequence[Path], n_context: int, n_target: int
         return_paths=True,
         dtype=p.dtype,
         resize=p.resize,
+        # the way the model was trained to see the missing values (runs saved before
+        # the option existed have no key: spatial)
+        nan_options=p.get("nan_options", "spatial"),
     )
     if pairs is not None:
         return EarthNetTestDataset(pairs=pairs, cloud=cloud, **kwargs)
@@ -565,12 +636,13 @@ def run_inference_dit(loader: DataLoader, bundle: DitBundle, device: torch.devic
     Restituisce, per ogni cubo, i frame futuri veri e quelli predetti.
     """
     from src.model import diffusion_utils as du
+    from src.model.condition_utils import apply_weather
 
     cfg = bundle.cfg
     captured: Captured = []
     for batch in loader:
         cube_paths = batch.get("cube_path")
-        batch = move_batch(batch, device, bundle.weight_dtype)
+        batch = apply_weather(bundle.weather, move_batch(batch, device, bundle.weight_dtype))
         with torch.no_grad(), autocast_context(device, bundle.mixed_precision):
             _, _, forecast = du.log_videos_local_and_wandb(
                 batch=batch,
@@ -809,6 +881,7 @@ def parse_args():
                    help="come si sceglie l'intervallo di intensita' condiviso da reale e predetto")
     p.add_argument("--cmap", type=str, default="viridis", help="colormap di matplotlib")
     p.add_argument("--dpi", type=int, default=120, help="risoluzione dei PNG")
+    add_weather_arguments(p)
     return p.parse_args()
 
 
@@ -833,6 +906,8 @@ def main() -> None:
     # --- run, config, checkpoint -----------------------------------------
     run_dir = resolve_run(args.model, family_dir)
     cfg = load_run_config(run_dir)
+    if args.type == "dit":
+        override_weather(cfg, args.weather_source, args.weather_checkpoint)
     device = resolve_device(args.device)
     if args.type == "dit":
         ckpt = resolve_dit_checkpoint(run_dir, args.checkpoint)
@@ -845,6 +920,8 @@ def main() -> None:
     print(f"checkpoint  : {ckpt.as_posix()}")
     print(f"device      : {device}")
     print(f"split       : {', '.join(s.name for s in args.split)}")
+    if args.type == "dit":
+        print(f"meteo       : {cfg.diffusion.weather.source}")
     print("=" * 78)
 
     vae, bundle, bundle_windows = None, None, None

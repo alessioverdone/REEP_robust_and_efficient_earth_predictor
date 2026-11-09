@@ -36,6 +36,7 @@ from einops import rearrange
 from src.config import DiffusionCfg
 from src.dataset.dataset_info import dataset_identity, load_dataset_info
 from src.model.autoencoder_utils import append_history_row, get_vae
+from src.model.condition_utils import apply_weather, weather_info
 from src.model.sgm import instantiate_from_config
 from src.model.sgm.modules.diffusionmodules.metric import EarthnetX_Metric
 from src.model.sgm.util import get_obj_from_str, default
@@ -43,6 +44,8 @@ from src.training.run_outputs import (count_parameters, environment_info, relati
                                       save_run_config, write_json)
 from src.training.ens_eval import ENS_KEYS, EnsEvaluator, wrap_with_cloud_mask
 from src.training.state import TrainState
+from src.utils.autoencoder_runs import (autoencoder_signature, checkpoint_path, describe_skipped,
+                                        find_by_project, find_latest, run_checkpoint)
 from src.utils.example_export import dataset_files, pick_cubes, save_cube_forecast
 from src.utils.plots import plot_diffusion_history, plot_lead_time_rmse
 
@@ -114,13 +117,15 @@ def load_first_stage_state_dict(path):
         ckpt = torch.load(path, map_location="cpu", weights_only=False)
 
     arch = {}
-    meta = {"dataset": None, "scale_factor": None, "shift_factor": None, "latent_stats": None}
+    meta = {"type": None, "dataset": None, "scale_factor": None, "shift_factor": None,
+            "latent_stats": None}
     if isinstance(ckpt, dict):
         # l'architettura puo' stare in un sottodizionario o sparsa alla radice
         # (save_checkpoint passa `extra` con update())
         declared = ckpt.get("arch") if isinstance(ckpt.get("arch"), dict) else ckpt
         arch = {k: declared[k] for k in _VAE_ARCH_KEYS if k in declared}
-        meta = {"dataset": ckpt.get("dataset"),
+        meta = {"type": (ckpt.get("arch") or {}).get("type") if isinstance(ckpt.get("arch"), dict) else None,
+                "dataset": ckpt.get("dataset"),
                 "scale_factor": ckpt.get("scale_factor"),
                 "shift_factor": ckpt.get("shift_factor"),
                 "latent_stats": ckpt.get("latent_stats")}
@@ -232,13 +237,13 @@ def build_first_stage_model(first_stage_config):
     somigliano. I valori vengono poi ricontrollati contro il checkpoint.
 
     Con 'type: mae' il first stage e' invece un Masked Autoencoder
-    (mae/first_stage.py), che espone la stessa interfaccia encode/decode e porta
-    i suoi params (non ha una fase 1 in questo repo).
+    (src/model/mae/first_stage.py), che espone la stessa interfaccia encode/decode e
+    i cui params, come quelli del VAE, vengono dalla sezione `autoencoder` (o dal run
+    a cui first_stage_config.run_dir punta).
     """
     if str(first_stage_config.get("type", "vae")).lower() == "mae":
-        # Import locale: se il pacchetto mae non c'e', il percorso VAE resta
-        # comunque funzionante.
-        from mae.first_stage import build_mae_first_stage
+        # Import locale: il percorso VAE non carica timm/il pacchetto mae
+        from src.model.mae.first_stage import build_mae_first_stage
 
         return build_mae_first_stage(first_stage_config)
 
@@ -285,6 +290,11 @@ def build_first_stage_model(first_stage_config):
         raise FileNotFoundError(f"pesi del VAE non trovati: {pretrained_path}")
 
     state_dict, declared_arch, meta = load_first_stage_state_dict(pretrained_path)
+    if meta.get("type") not in (None, "vae"):
+        raise ValueError(
+            f"{pretrained_path} e' un autoencoder di tipo {meta['type']!r}, ma il config "
+            f"chiede un VAE (autoencoder.type=vae / first_stage_config.type=vae)."
+        )
     check_first_stage_arch(
         pretrained_path,
         declared=declared_arch,
@@ -340,41 +350,59 @@ def build_first_stage_model(first_stage_config):
 
 def resolve_first_stage_path(cfg):
     """
-    diffusion.first_stage_config.pretrained_path = 'latest' becomes the best.pt
-    of the most recent COMPLETED autoencoder run (under autoencoder.outputs_dir)
-    trained on the current dataset at data.params.resize. Any other value is a
-    path and is left as it is. The config is updated in place, so the path
-    actually used ends up in the logs and in the trackers.
+    The checkpoint diffusion.first_stage_config points at, as a file:
+
+      - pretrained_path = a best.pt (or any checkpoint): used as it is. A run folder
+        stands for its checkpoints/best.pt;
+      - pretrained_path = 'latest' and project_name: the best.pt of the most recent
+        COMPLETED autoencoder run launched with that run.project_name;
+      - pretrained_path = 'latest', no project_name: the best.pt of the most recent
+        COMPLETED run under autoencoder.outputs_dir with the autoencoder of the current
+        config (same type, same architecture and latent shape), trained on the current
+        dataset at data.params.resize. A MAE counts only once it has been finetuned.
+
+    The config is updated in place, so the path actually used ends up in the logs and in
+    the trackers.
     """
     first_stage = cfg.diffusion.first_stage_config
-    if first_stage.type != "vae" or first_stage.pretrained_path != "latest":
+    outputs_dir = cfg.autoencoder.outputs_dir
+
+    if first_stage.pretrained_path != "latest":
+        path = checkpoint_path(first_stage.pretrained_path)
+        first_stage.pretrained_path = path
+        return path
+
+    if first_stage.project_name:
+        run, skipped = find_by_project(outputs_dir, first_stage.project_name)
+        if run is None:
+            raise FileNotFoundError(
+                f"diffusion.first_stage_config.project_name={first_stage.project_name!r}: no "
+                f"completed autoencoder run launched with that run.project_name in "
+                f"{outputs_dir}.\n{describe_skipped(skipped)}"
+            )
+        first_stage.pretrained_path = str(run_checkpoint(run))
+        logger.info(f"first_stage project_name={first_stage.project_name} -> "
+                    f"{first_stage.pretrained_path}")
         return first_stage.pretrained_path
 
     current = dataset_identity(load_dataset_info(cfg.data.params.dataset_json))
     resize = cfg.data.params.resize
-    outputs_dir = cfg.autoencoder.outputs_dir
-    runs = sorted(os.listdir(outputs_dir), reverse=True) if os.path.isdir(outputs_dir) else []
-    for run in runs:
-        best = os.path.join(outputs_dir, run, "checkpoints", "best.pt")
-        info_json = os.path.join(outputs_dir, run, "artifacts", "training_info.json")
-        if not (os.path.isfile(best) and os.path.isfile(info_json)):
-            continue
-        with open(info_json) as f:
-            info = json.load(f)
-        dataset = info.get("dataset", {})
-        if (info.get("run", {}).get("status") == "completed"
-                and (dataset.get("identity") or {}).get("id") == current["id"]
-                and list(dataset.get("training_resolution") or []) == [resize, resize]):
-            first_stage.pretrained_path = best
-            logger.info(f"first_stage pretrained_path=latest -> {best}")
-            return best
-
-    raise FileNotFoundError(
-        f"diffusion.first_stage_config.pretrained_path=latest: no completed "
-        f"autoencoder run in {outputs_dir} trained on dataset {current['name']} "
-        f"(id {current['id']}) at {resize}x{resize}. Train one with "
-        f"src/scripts/run_autoencoder_train.py, or set pretrained_path to a checkpoint."
-    )
+    signature = autoencoder_signature(OmegaConf.to_container(cfg.autoencoder, resolve=True),
+                                      cfg.data.params.n_channels)
+    run, skipped = find_latest(outputs_dir, signature, current["id"], resize)
+    if run is None:
+        raise FileNotFoundError(
+            f"diffusion.first_stage_config.pretrained_path=latest: no completed autoencoder "
+            f"run in {outputs_dir} with type={signature['type']}, latent_channels="
+            f"{signature['latent_channels']}, down_ratio={signature['down_ratio']} (and the "
+            f"architecture of the `autoencoder` section) trained on dataset {current['name']} "
+            f"(id {current['id']}) at {resize}x{resize}.\n{describe_skipped(skipped)}\n"
+            f"Train one with src/scripts/run_autoencoder_train.py, or set pretrained_path "
+            f"(a checkpoint or a run folder) or project_name."
+        )
+    first_stage.pretrained_path = str(run_checkpoint(run))
+    logger.info(f"first_stage pretrained_path=latest -> {first_stage.pretrained_path}")
+    return first_stage.pretrained_path
 
 
 def check_first_stage_dataset(cfg,
@@ -1675,6 +1703,7 @@ def describe_run(cfg,
             "down_ratio": first_stage_info["down_ratio"],
             "parameters": count_parameters(first_stage_model),
         },
+        "weather": weather_info(cfg, rt.weather),
         "model": {
             "network": cfg.diffusion.network_config.target,
             "architecture": {"depth": net.depth,
@@ -1727,6 +1756,7 @@ def training_info(cfg,
         },
         "dataset": state.static.get("dataset", {}),
         "first_stage": state.static.get("first_stage", {}),
+        "weather": state.static.get("weather", {}),
         "model": state.static.get("model", {}),
         "training": {
             "epochs_planned": acc.num_train_epochs,
@@ -2070,6 +2100,8 @@ def train_loop(cfg,
             for batch_key in batch.keys():
                 if torch.is_tensor(batch[batch_key]):
                     batch[batch_key] = batch[batch_key].to(dtype=weight_dtype)
+            # diffusion.weather: the future weather observed, or forecast by the predictor
+            batch = apply_weather(rt.weather, batch)
 
             x = batch[config_diffusion.input_key]  # 遥感图像
             with accelerator.accumulate(model):
@@ -2224,6 +2256,7 @@ def train_loop(cfg,
                 for batch_key in batch.keys():
                     if torch.is_tensor(batch[batch_key]):
                         batch[batch_key] = batch[batch_key].to(dtype=weight_dtype)
+                batch = apply_weather(rt.weather, batch)
                 validate_log, batch_sums, forecast = log_videos_local_and_wandb(
                     batch=batch,
                     model=model,
@@ -2399,6 +2432,7 @@ def train_loop(cfg,
                 for batch_key in batch.keys():
                     if torch.is_tensor(batch[batch_key]):
                         batch[batch_key] = batch[batch_key].to(dtype=weight_dtype)
+                batch = apply_weather(rt.weather, batch)
                 _, _, forecast = log_videos_local_and_wandb(
                     batch=batch,
                     model=model,

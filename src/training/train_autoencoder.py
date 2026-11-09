@@ -2,6 +2,12 @@
 Fase 1 dell'esperimento: addestramento dell'autoencoder che comprime le
 immagini Sentinel-2 nel latente su cui poi lavora il diffusion model.
 
+L'autoencoder e' scelto da cfg.autoencoder.type: 'vae' (AutoencoderKL convoluzionale) o
+'mae' (Masked Autoencoder, src/model/mae/; si addestra in due run, vedi AutoencoderMAECfg).
+Il loop e' lo stesso: tutto cio' che passa per encode(x).latent_dist.mean / decode(z).sample
+(validazione, statistiche dei latenti, figure) non distingue i due; cambiano il modello, il
+passo di training, l'ottimizzatore con la sua schedule e la metrica che sceglie il best.pt.
+
 Lo script di lancio e' src/scripts/run_autoencoder_train.py e ha la stessa
 struttura di quello della fase 2: configurazione, dati, modello, training. Qui
 dentro non ci sono costanti: ogni numero viene da cfg.autoencoder (schema in
@@ -30,9 +36,13 @@ from src.model.autoencoder_utils import (append_history_row, compute_batch_psnr,
                                          compute_ssim_torch, get_vae, load_checkpoint,
                                          reconstruction_loss_fn, resize_images,
                                          save_checkpoint)
+from src.training.mae_training import (autocast_context, base_lr, build_mae_autoencoder,
+                                       check_amp, epoch_objective, lr_at, make_grad_scaler,
+                                       make_optimizer)
 from src.training.run_outputs import (count_parameters, environment_info, file_size_mb,
                                       measure_flops, relative_to_project, write_json)
 from src.training.state import AutoencoderState, monitored_value
+from src.utils.autoencoder_runs import MAE_KEYS
 from src.utils.ens_metrics import load_cloud_frames
 from src.utils.plots import plot_history, save_band_grids
 
@@ -95,6 +105,15 @@ def instantiate_autoencoder(cfg,
             f"fase 2 costruisce il first stage su quel valore: vanno allineati."
         )
 
+    if cfg.autoencoder.type == "mae":
+        check_amp(rt.device, cfg.autoencoder.mae.amp)
+        vae = build_mae_autoencoder(cfg, n_channels, rt.device)
+        total = sum(p.numel() for p in vae.parameters())
+        logger.info(f"[autoencoder] MAE ({cfg.autoencoder.mae.stage}): {total / 1e6:.1f}M parametri, "
+                    f"latent_channels={cfg.autoencoder.latent_channels}, "
+                    f"down_ratio={cfg.autoencoder.down_ratio} (patch_size)")
+        return vae
+
     vae = get_vae(
         in_channels=n_channels,
         out_channels=n_channels,
@@ -113,8 +132,14 @@ def instantiate_autoencoder(cfg,
 
 
 def prepare_training(cfg, vae):
-    """Optimizer e scheduler. Lo scheduler segue la metrica di save_best_by."""
+    """
+    Optimizer e scheduler. VAE: lo scheduler segue la metrica di save_best_by. MAE: nessuno
+    scheduler, il learning rate e' una funzione dell'epoca frazionaria (lr_at) che il loop
+    aggiorna a ogni iterazione.
+    """
     auto = cfg.autoencoder
+    if auto.type == "mae":
+        return make_optimizer(cfg, vae), None
     optimizer = torch.optim.AdamW(vae.parameters(),
                                   lr=auto.lr,
                                   weight_decay=auto.weight_decay)
@@ -180,7 +205,7 @@ def configure_train(cfg,
                          state.start_epoch)
         logger.info(f"[autoencoder] ripreso da {auto.resume_from}: "
                     f"start_epoch={state.start_epoch}, "
-                    f"best_{auto.save_best_by}={state.best_metric}")
+                    f"best_{monitored_name(cfg)}={state.best_metric}")
 
     logger.info(f"[autoencoder] outputs del run in {outputs.root}")
     return state
@@ -203,7 +228,7 @@ def describe_run(cfg,
     auto = cfg.autoencoder
     native = loaders["train"].dataset.image_size
     n_channels = loaders["train"].dataset.n_channels
-    down_ratio = 2 ** (len(auto.block_out_channels) - 1)
+    down_ratio = auto.down_ratio
     latent_size = auto.image_size // down_ratio
 
     # FLOPs of one image at the training resolution, forward only. Encoder and
@@ -242,14 +267,7 @@ def describe_run(cfg,
         },
         "model": {
             "class": type(vae).__name__,
-            "architecture": {
-                "in_channels": n_channels,
-                "latent_channels": auto.latent_channels,
-                "block_out_channels": list(auto.block_out_channels),
-                "layers_per_block": auto.layers_per_block,
-                "norm_num_groups": auto.norm_num_groups,
-                "down_ratio": down_ratio,
-            },
+            "architecture": architecture_info(cfg, n_channels),
             "parameters": count_parameters(vae),
             "input_shape": [n_channels, auto.image_size, auto.image_size],
             "latent_shape": [auto.latent_channels, latent_size, latent_size],
@@ -268,6 +286,78 @@ def describe_run(cfg,
     logger.info(f"[autoencoder] {state.static['model']['parameters']['total'] / 1e6:.2f}M "
                 f"parametri, {(encoder_flops + decoder_flops) / 1e9:.2f} GFLOPs/immagine "
                 f"(forward, {auto.image_size}x{auto.image_size})")
+
+
+def architecture_info(cfg,
+                      n_channels):
+    """The hyperparameters of the autoencoder of cfg.autoencoder, for training_info.json."""
+    auto = cfg.autoencoder
+    architecture = {"type": auto.type,
+                    "in_channels": n_channels,
+                    "latent_channels": auto.latent_channels,
+                    "down_ratio": auto.down_ratio}
+    if auto.type == "mae":
+        architecture["patch_size"] = auto.down_ratio
+        architecture.update({key: auto.mae[key] for key in MAE_KEYS})
+    else:
+        architecture.update({"block_out_channels": list(auto.block_out_channels),
+                             "layers_per_block": auto.layers_per_block,
+                             "norm_num_groups": auto.norm_num_groups})
+    return architecture
+
+
+def training_description(cfg,
+                         optimizer):
+    """Optimizer, schedule, loss and early stopping of the run, for training_info.json."""
+    auto = cfg.autoencoder
+    early_stopping = {"enabled": auto.early_stopping_patience > 0,
+                      "monitor": f"val_{monitored_name(cfg)}",
+                      "patience": auto.early_stopping_patience,
+                      "min_delta": auto.early_stopping_min_delta}
+    if auto.type == "mae":
+        mae = auto.mae
+        return {
+            "stage": mae.stage,
+            "init_from": mae.init_from,
+            "optimizer": {"name": type(optimizer).__name__,
+                          "lr": base_lr(cfg),
+                          "weight_decay": mae.weight_decay,
+                          "grad_clip_norm": auto.grad_clip_norm},
+            "scheduler": {"name": "linear warmup + cosine (per iteration)",
+                          "warmup_epochs": mae.warmup_epochs,
+                          "min_lr": mae.min_lr},
+            "mask": {"mask_ratio": mae.mask_ratio,
+                     "ramp_epochs": mae.mask_ramp_epochs if mae.stage == "finetune" else None},
+            "amp": mae.amp,
+            "early_stopping": early_stopping,
+            "loss": ("MSE on the hidden patches" if mae.stage == "pretrain"
+                     else "MSE on every patch"),
+        }
+    return {
+        "optimizer": {"name": type(optimizer).__name__,
+                      "lr": auto.lr,
+                      "weight_decay": auto.weight_decay,
+                      "grad_clip_norm": auto.grad_clip_norm},
+        "scheduler": {"name": "ReduceLROnPlateau",
+                      "monitor": f"val_{auto.save_best_by}",
+                      "factor": auto.lr_scheduler_factor,
+                      "patience": auto.lr_scheduler_patience},
+        "early_stopping": early_stopping,
+        "loss": "MSE",
+    }
+
+
+def monitored_name(cfg):
+    """
+    The validation metric that chooses best.pt, drives the early stopping and (VAE) the lr
+    scheduler: autoencoder.save_best_by, except in the pretrain stage of a MAE, whose only
+    meaningful measure is the masked loss (with no mask the pretrained decoder is not
+    expected to reconstruct well).
+    """
+    auto = cfg.autoencoder
+    if auto.type == "mae" and auto.mae.stage == "pretrain":
+        return "masked_loss"
+    return auto.save_best_by
 
 
 def training_info(cfg,
@@ -304,28 +394,18 @@ def training_info(cfg,
             "resumed_from": state.resumed_from,
             "global_step": state.global_step,
             "batch_size": auto.batch_size,
-            "optimizer": {"name": type(optimizer).__name__,
-                          "lr": auto.lr,
-                          "weight_decay": auto.weight_decay,
-                          "grad_clip_norm": auto.grad_clip_norm},
-            "scheduler": {"name": "ReduceLROnPlateau",
-                          "monitor": f"val_{auto.save_best_by}",
-                          "factor": auto.lr_scheduler_factor,
-                          "patience": auto.lr_scheduler_patience},
+            **{key: value for key, value in training_description(cfg, optimizer).items()
+               if key != "early_stopping"},
             "lr_final": optimizer.param_groups[0]["lr"],
             "lr_reductions": state.lr_reductions,
-            "early_stopping": {"enabled": auto.early_stopping_patience > 0,
-                               "monitor": f"val_{auto.save_best_by}",
-                               "patience": auto.early_stopping_patience,
-                               "min_delta": auto.early_stopping_min_delta,
+            "early_stopping": {**training_description(cfg, optimizer)["early_stopping"],
                                "epochs_without_improvement": state.epochs_without_improvement,
                                "triggered": state.stopped_early,
                                "stopped_at_epoch": (state.epochs_completed
                                                     if state.stopped_early else None)},
-            "loss": "MSE",
         },
         "metrics": {
-            "selection_criterion": f"val_{auto.save_best_by}",
+            "selection_criterion": f"val_{monitored_name(cfg)}",
             "train_last": state.train_metrics,
             "val_last": state.val_metrics,
             "val_best": {"epoch": state.best_epoch,
@@ -353,8 +433,8 @@ def training_info(cfg,
                 "file": "best.pt",
                 "path": relative_to_project(os.path.join(outputs.checkpoints, "best.pt")),
                 "epoch": best["epoch"],
-                "criterion": f"val_{auto.save_best_by}",
-                "value": state.best_val_metrics.get(auto.save_best_by),
+                "criterion": f"val_{monitored_name(cfg)}",
+                "value": state.best_val_metrics.get(monitored_name(cfg)),
             },
             "saved": [state.checkpoints[name] for name in sorted(state.checkpoints)],
         },
@@ -380,11 +460,15 @@ def write_training_info(cfg,
                              optimizer))
 
 
-def update_figures(outputs,
+def update_figures(cfg,
+                   outputs,
                    state):
+    metrics = ("loss", "mse", "psnr", "ssim")
+    if cfg.autoencoder.type == "mae":
+        metrics += ("masked_loss",)
     plot_history(outputs.history_csv,
                  outputs.curves,
-                 metrics=("loss", "mse", "psnr", "ssim"),
+                 metrics=metrics,
                  best_epoch=state.best_epoch)
 
 
@@ -423,11 +507,22 @@ def mark_run_ended(cfg,
 
 @torch.no_grad()
 def evaluate_vae(cfg, rt, vae, dataloader, desc="Validation"):
-    """Una passata su un set di valutazione: loss, mse, psnr, ssim."""
+    """
+    Una passata su un set di valutazione: loss, mse, psnr, ssim della ricostruzione.
+    Per il MAE e' sempre quella SENZA maschera (e' come la usa la diffusione), piu'
+    masked_loss: l'obiettivo del pretraining, a autoencoder.mae.mask_ratio, con una maschera
+    che e' la stessa a ogni validazione (altrimenti il best.pt del pretrain sceglierebbe
+    fra misure su maschere diverse).
+    """
     data_range = cfg.autoencoder.data_range
+    is_mae = cfg.autoencoder.type == "mae"
+    mask_ratio = cfg.autoencoder.mae.mask_ratio
+    amp = cfg.autoencoder.mae.amp
     vae.eval()
 
     running = {"loss": 0.0, "mse": 0.0, "psnr": 0.0, "ssim": 0.0}
+    if is_mae:
+        running["masked_loss"] = 0.0
     n_samples = 0
     n_batches = 0
 
@@ -435,9 +530,21 @@ def evaluate_vae(cfg, rt, vae, dataloader, desc="Validation"):
         imgs = resize_images(batch["tif"].to(rt.device, non_blocking=True),
                              cfg.autoencoder.image_size)
 
-        # media della posterior, non un campione: i latenti di riferimento
-        # devono essere deterministici (stessa scelta della fase 2)
-        recon = vae.decode(vae.encode(imgs).latent_dist.mean).sample
+        if is_mae:
+            with autocast_context(rt.device, amp):
+                recon = vae.decode(vae.encode(imgs).latent_dist.mean).sample
+                if mask_ratio > 0:
+                    with torch.random.fork_rng(devices=[rt.device] if rt.device.type == "cuda" else []):
+                        torch.manual_seed(0)
+                        masked_loss, _, _ = vae.mae(imgs, mask_ratio=mask_ratio)
+                else:
+                    masked_loss = torch.zeros((), device=rt.device)
+            recon = recon.float()
+            running["masked_loss"] += masked_loss.item() * imgs.size(0)
+        else:
+            # media della posterior, non un campione: i latenti di riferimento
+            # devono essere deterministici (stessa scelta della fase 2)
+            recon = vae.decode(vae.encode(imgs).latent_dist.mean).sample
         loss = reconstruction_loss_fn(recon, imgs)
 
         bs = imgs.size(0)
@@ -448,12 +555,9 @@ def evaluate_vae(cfg, rt, vae, dataloader, desc="Validation"):
         running["psnr"] += compute_batch_psnr(recon, imgs, data_range=data_range)
         running["ssim"] += compute_ssim_torch(recon, imgs, data_range=data_range).item()
 
-    return {
-        "loss": running["loss"] / n_samples,
-        "mse": running["mse"] / n_samples,
-        "psnr": running["psnr"] / n_batches,
-        "ssim": running["ssim"] / n_batches,
-    }, n_samples
+    per_image = ("loss", "mse", "masked_loss")
+    return {key: value / (n_samples if key in per_image else n_batches)
+            for key, value in running.items()}, n_samples
 
 
 def build_examples(cfg,
@@ -553,24 +657,36 @@ def save_final_examples(rt,
                 f"{os.path.join(outputs.examples, 'final')}")
 
 
-def _checkpoint_extra(cfg, state, train_metrics, val_metrics):
+def _checkpoint_extra(cfg, vae, state, train_metrics, val_metrics):
     """
     Cosa si salva accanto ai pesi. L'architettura ci va per intero: e' il
     contratto con la fase 2, che la rilegge per controllare di stare
     ricostruendo lo stesso modello prima di caricare lo state_dict.
     """
     auto = cfg.autoencoder
+    arch = {
+        "type": auto.type,
+        "in_channels": cfg.data.params.n_channels,
+        "latent_channels": auto.latent_channels,
+        "down_ratio": auto.down_ratio,
+        # resolution the weights were trained at: the latent statistics
+        # (and so diffusion.scale_factor) depend on it
+        "image_size": auto.image_size,
+    }
+    extra = {}
+    if auto.type == "mae":
+        extra["stage"] = auto.mae.stage
+        # the hyperparameters the MAE was built with: the first stage rebuilds it from them
+        # and refuses a config that says otherwise (num_heads and mlp_ratio do not show up
+        # in the shapes of the weights)
+        extra["mae_params"] = dict(vae.mae.config)
+        arch["patch_size"] = auto.down_ratio
+    else:
+        arch.update({"block_out_channels": list(auto.block_out_channels),
+                     "layers_per_block": auto.layers_per_block,
+                     "norm_num_groups": auto.norm_num_groups})
     return {
-        "arch": {
-            "in_channels": cfg.data.params.n_channels,
-            "latent_channels": auto.latent_channels,
-            "block_out_channels": list(auto.block_out_channels),
-            "layers_per_block": auto.layers_per_block,
-            "norm_num_groups": auto.norm_num_groups,
-            # resolution the weights were trained at: the latent statistics
-            # (and so diffusion.scale_factor) depend on it
-            "image_size": auto.image_size,
-        },
+        "arch": arch,
         # the preprocessed dataset (name + id of dataset.json) the weights were
         # trained on: phase 2 refuses them on a different one
         "dataset": state.static["dataset"]["identity"],
@@ -578,10 +694,11 @@ def _checkpoint_extra(cfg, state, train_metrics, val_metrics):
         "best_epoch": state.best_epoch,
         "early_stop_reference": state.early_stop_reference,
         "epochs_without_improvement": state.epochs_without_improvement,
-        "save_best_by": auto.save_best_by,
+        "save_best_by": monitored_name(cfg),
         "train_metrics": train_metrics,
         "val_metrics": val_metrics,
         "latent_channels": auto.latent_channels,
+        **extra,
     }
 
 
@@ -601,7 +718,7 @@ def _save_run_checkpoint(cfg,
         "file": name,
         "epoch": epoch + 1,
         "size_mb": file_size_mb(path),
-        f"val_{cfg.autoencoder.save_best_by}": extra["val_metrics"][cfg.autoencoder.save_best_by],
+        f"val_{monitored_name(cfg)}": extra["val_metrics"][monitored_name(cfg)],
     }
     return path
 
@@ -615,6 +732,9 @@ def update_early_stopping(cfg,
     state.stopped_early once they reach the patience. Disabled with patience 0.
     """
     auto = cfg.autoencoder
+    if auto.type == "mae" and auto.mae.stage == "pretrain":
+        # the masked loss still falls slowly for the whole pretraining: it is not stopped early
+        return
     if monitor_value < state.early_stop_reference - auto.early_stopping_min_delta:
         state.early_stop_reference = monitor_value
         state.epochs_without_improvement = 0
@@ -641,6 +761,10 @@ def train_vae(cfg,
     """
     auto = cfg.autoencoder
     data_range = auto.data_range
+    is_mae = auto.type == "mae"
+    scaler = make_grad_scaler(rt.device, auto.mae.amp) if is_mae else None
+    steps_per_epoch = len(loaders["train"])
+    monitor_name = monitored_name(cfg)
     write_training_info(cfg,
                         outputs,
                         state,
@@ -655,33 +779,63 @@ def train_vae(cfg,
         n_batches = 0
         epoch_start = time.time()
 
-        pbar = tqdm(loaders["train"], desc=f"Epoch {epoch + 1}/{auto.num_epochs}")
-        for batch in pbar:
+        description = f"Epoch {epoch + 1}/{auto.num_epochs}"
+        if is_mae:
+            # what this epoch asks of the MAE: how much of the image is hidden, and
+            # whether the loss covers only the hidden patches (pretrain) or all of them
+            mask_ratio, loss_on_all_patches = epoch_objective(cfg, epoch)
+            description += f" [{auto.mae.stage}, mask {mask_ratio:.2f}]"
+
+        pbar = tqdm(loaders["train"], desc=description)
+        for step, batch in enumerate(pbar):
             imgs = resize_images(batch["tif"].to(rt.device, non_blocking=True),
                                  auto.image_size)
             optimizer.zero_grad(set_to_none=True)
 
-            posterior = vae.encode(imgs).latent_dist
-            z = posterior.rsample() if hasattr(posterior, "rsample") else posterior.sample()
-            recon = vae.decode(z).sample
+            if is_mae:
+                # the learning rate follows the fractional epoch, at every iteration
+                for group in optimizer.param_groups:
+                    group["lr"] = lr_at(cfg, epoch + step / steps_per_epoch)
+                with autocast_context(rt.device, auto.mae.amp):
+                    loss, pred, _ = vae.mae(imgs,
+                                            mask_ratio=mask_ratio,
+                                            loss_on_all_patches=loss_on_all_patches)
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"non-finite loss at epoch {epoch + 1}, step {step}")
+                # pred covers every patch, the visible ones too: the whole image the
+                # decoder would paint
+                recon = vae.mae.unpatchify(pred.detach().float())
+                scaler.scale(loss).backward()
+                if auto.grad_clip_norm is not None and auto.grad_clip_norm > 0:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(vae.parameters(), auto.grad_clip_norm)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                posterior = vae.encode(imgs).latent_dist
+                z = posterior.rsample() if hasattr(posterior, "rsample") else posterior.sample()
+                recon = vae.decode(z).sample
 
-            loss = reconstruction_loss_fn(recon, imgs)
-            loss.backward()
+                loss = reconstruction_loss_fn(recon, imgs)
+                loss.backward()
 
-            if auto.grad_clip_norm is not None and auto.grad_clip_norm > 0:
-                torch.nn.utils.clip_grad_norm_(vae.parameters(), auto.grad_clip_norm)
-            optimizer.step()
+                if auto.grad_clip_norm is not None and auto.grad_clip_norm > 0:
+                    torch.nn.utils.clip_grad_norm_(vae.parameters(), auto.grad_clip_norm)
+                optimizer.step()
 
             with torch.no_grad():
                 ssim_val = compute_ssim_torch(recon, imgs, data_range=data_range)
                 psnr_val = compute_batch_psnr(recon, imgs, data_range=data_range)
+                # VAE: the loss is the MSE. MAE: the loss is the objective of the stage
+                # (masked patches only in pretrain), the MSE is the one of the image
+                mse_val = reconstruction_loss_fn(recon, imgs) if is_mae else loss
 
             bs = imgs.size(0)
             n_samples += bs
             n_batches += 1
             state.global_step += 1
             running["loss"] += loss.item() * bs
-            running["mse"] += loss.item() * bs
+            running["mse"] += mse_val.item() * bs
             running["psnr"] += psnr_val
             running["ssim"] += ssim_val.item()
 
@@ -716,11 +870,12 @@ def train_vae(cfg,
         # Un solo criterio per scheduler e checkpoint migliore, quello del
         # config: per psnr e ssim il valore e' cambiato di segno, cosi' qui si
         # guarda sempre il minimo.
-        monitor_value = monitored_value(val_metrics, auto.save_best_by)
+        monitor_value = monitored_value(val_metrics, monitor_name)
         lr_before = optimizer.param_groups[0]["lr"]
-        scheduler.step(monitor_value)
+        if scheduler is not None:
+            scheduler.step(monitor_value)
         lr_after = optimizer.param_groups[0]["lr"]
-        if lr_after < lr_before:
+        if lr_after < lr_before and scheduler is not None:
             state.lr_reductions.append({"epoch": epoch + 1, "lr": lr_after})
             logger.info(f"[autoencoder] lr ridotto: {lr_before:.2e} -> {lr_after:.2e}")
 
@@ -729,8 +884,9 @@ def train_vae(cfg,
             f"TRAIN loss={train_metrics['loss']:.6f} mse={train_metrics['mse']:.6f} "
             f"psnr={train_metrics['psnr']:.4f} ssim={train_metrics['ssim']:.4f} | "
             f"VAL loss={val_metrics['loss']:.6f} mse={val_metrics['mse']:.6f} "
-            f"psnr={val_metrics['psnr']:.4f} ssim={val_metrics['ssim']:.4f} | "
-            f"{epoch_seconds:.0f}s train, {val_seconds:.0f}s val"
+            f"psnr={val_metrics['psnr']:.4f} ssim={val_metrics['ssim']:.4f}"
+            + (f" masked_loss={val_metrics['masked_loss']:.6f}" if is_mae else "")
+            + f" | {epoch_seconds:.0f}s train, {val_seconds:.0f}s val"
         )
 
         history_row = {
@@ -745,6 +901,8 @@ def train_vae(cfg,
             "val_mse": val_metrics["mse"],
             "val_psnr": val_metrics["psnr"],
             "val_ssim": val_metrics["ssim"],
+            **({"mask_ratio": mask_ratio,
+                "val_masked_loss": val_metrics["masked_loss"]} if is_mae else {}),
             "epoch_train_time_s": epoch_seconds,
             "epoch_val_time_s": val_seconds,
             "train_images_per_s": n_samples / epoch_seconds,
@@ -761,8 +919,8 @@ def train_vae(cfg,
             state.best_val_metrics = dict(val_metrics)
             state.best_state_dict = {k: v.detach().cpu().clone()
                                      for k, v in vae.state_dict().items()}
-            logger.info(f"[autoencoder] nuovo BEST su {auto.save_best_by}: "
-                        f"{val_metrics[auto.save_best_by]:.6f} (epoca {epoch + 1})")
+            logger.info(f"[autoencoder] nuovo BEST su {monitor_name}: "
+                        f"{val_metrics[monitor_name]:.6f} (epoca {epoch + 1})")
 
         update_early_stopping(cfg,
                               state,
@@ -770,7 +928,7 @@ def train_vae(cfg,
 
         # only last.pt and best.pt, and none at all with save_checkpoints=false
         if auto.save_checkpoints:
-            extra = _checkpoint_extra(cfg, state, train_metrics, val_metrics)
+            extra = _checkpoint_extra(cfg, vae, state, train_metrics, val_metrics)
             _save_run_checkpoint(cfg, outputs, state, "last.pt",
                                  vae, optimizer, scheduler, epoch, extra)
             if is_best:
@@ -784,7 +942,8 @@ def train_vae(cfg,
                           os.path.join(outputs.examples, f"epochs_{epoch + 1:03d}"),
                           title=f"validation, epoch {epoch + 1}")
 
-        update_figures(outputs,
+        update_figures(cfg,
+                       outputs,
                        state)
         write_training_info(cfg,
                             outputs,
@@ -795,7 +954,7 @@ def train_vae(cfg,
         if state.stopped_early:
             logger.info(f"[autoencoder] early stopping all'epoca {epoch + 1}: "
                         f"{state.epochs_without_improvement} epoche senza miglioramenti "
-                        f"di val_{auto.save_best_by} oltre "
+                        f"di val_{monitor_name} oltre "
                         f"min_delta={auto.early_stopping_min_delta}")
             break
 
@@ -874,6 +1033,10 @@ def measure_scale_factor(cfg,
     """
     if state.best_state_dict is None:
         logger.info("[autoencoder] nessun peso migliore in questo run: scale_factor non misurato")
+        return state
+    if cfg.autoencoder.type == "mae" and cfg.autoencoder.mae.stage == "pretrain":
+        logger.info("[autoencoder] MAE pretrain: non e' un first stage (lo e' il finetune), "
+                    "scale_factor non misurato")
         return state
 
     vae.load_state_dict(state.best_state_dict)

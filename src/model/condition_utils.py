@@ -17,6 +17,7 @@ import logging
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Optional
 
 import numpy as np
 import torch
@@ -26,6 +27,8 @@ from omegaconf import OmegaConf
 from src.config import TrainCfg, project_path
 from src.dataset.dataset_info import dataset_identity, load_dataset_info
 from src.dataset.meso_series import variable_names
+from src.dataset.nan_fill import SPATIAL
+from src.training.run_outputs import relative_to_project
 
 logger = logging.getLogger(__name__)
 
@@ -87,13 +90,18 @@ def build_from_arch(arch: dict) -> nn.Module:
 def series_contract(cfg: TrainCfg, lo: np.ndarray, hi: np.ndarray) -> dict:
     """How the weather reaches the model: stored in the checkpoints, checked by phase 2."""
     cond = cfg.condition
-    return {"meso_agg": cond.meso_agg,
-            "T": cond.T,
-            "steps_per_frame": cond.steps_per_frame,
-            "center_crop": cond.center_crop,
-            "variables": variable_names(cfg),
-            "lo": [float(v) for v in lo],
-            "hi": [float(v) for v in hi]}
+    contract = {"meso_agg": cond.meso_agg,
+                "T": cond.T,
+                "steps_per_frame": cond.steps_per_frame,
+                "center_crop": cond.center_crop,
+                "variables": variable_names(cfg),
+                "lo": [float(v) for v in lo],
+                "hi": [float(v) for v in hi]}
+    if cond.nan_options != SPATIAL:
+        # only when it is not the default: the checkpoints made before the option
+        # existed were trained on the spatial fill
+        contract["nan_options"] = cond.nan_options
+    return contract
 
 
 def load_condition_checkpoint(path: str, device=None) -> tuple[nn.Module, dict]:
@@ -150,16 +158,20 @@ def _run_mismatches(info: dict, required: dict) -> list:
 
 def resolve_condition_path(cfg: TrainCfg) -> str:
     """
-    condition.pretrained_path = 'latest' becomes the best.pt of the most recent
+    The predictor spec, diffusion.weather.condition_path or, when null,
+    condition.pretrained_path: 'latest' becomes the best.pt of the most recent
     COMPLETED condition run (under condition.outputs_dir) trained on the current
     dataset whose weather and frames fit phase 2 (phase2_requirements): a newer
     run made otherwise never hides an older one that fits. Any other value is a
     path and is left as it is. The config is updated in place, so the path
-    actually used ends up in the logs.
+    actually used ends up in the logs and in the config saved with the run.
     """
     cond = cfg.condition
-    if cond.pretrained_path != "latest":
-        return cond.pretrained_path
+    weather = cfg.diffusion.weather
+    holder, key = ((weather, "condition_path") if weather.condition_path is not None
+                   else (cond, "pretrained_path"))
+    if holder[key] != "latest":
+        return holder[key]
     current = dataset_identity(load_dataset_info(cfg.data.params.dataset_json))
     required = phase2_requirements(cfg)
     newest_mismatch = None
@@ -169,18 +181,22 @@ def resolve_condition_path(cfg: TrainCfg) -> str:
             continue
         mismatches = _run_mismatches(info, required)
         if not mismatches:
-            cond.pretrained_path = str(best)
-            logger.info(f"condition pretrained_path=latest -> {best}")
+            holder[key] = str(best)
+            logger.info(f"condition predictor 'latest' -> {best}")
             return str(best)
         newest_mismatch = newest_mismatch or (run_dir.name, mismatches)
     hint = (f" The newest run on this dataset, {newest_mismatch[0]}, has "
             f"{', '.join(newest_mismatch[1])}: e.g. the DiT reads data.params.meso_agg, the model "
             f"was trained with condition.meso_agg." if newest_mismatch else "")
+    if newest_mismatch and any(m.startswith(("T=", "n_context=", "n_predict=")) for m in newest_mismatch[1]):
+        hint += (" A predictor forecasts 20 frames from 10: for extreme and seasonal use "
+                 "--autoregressive (test_eval.long_window: false), which keeps those windows.")
     raise FileNotFoundError(
-        f"condition.pretrained_path=latest: no completed condition run in {cond.outputs_dir} "
+        f"condition predictor 'latest': no completed condition run in {cond.outputs_dir} "
         f"trained on dataset {current['name']} (id {current['id']}) that fits phase 2 "
         f"({', '.join(f'{k}={v!r}' for k, v in required.items())}).{hint} Train one with "
-        f"src/scripts/run_condition_train.py, or set condition.pretrained_path to a checkpoint.")
+        f"src/scripts/run_condition_train.py, or set diffusion.weather.condition_path "
+        f"(or condition.pretrained_path) to a checkpoint.")
 
 
 # ================================= PHASE 2 =================================
@@ -212,7 +228,10 @@ class ConditionPredictor(nn.Module):
     @torch.no_grad()
     def forward(self, meso: torch.Tensor) -> torch.Tensor:
         context = meso[:, :self.n_context]
-        forecast = self.model(context.float()).clamp(-1.0, 1.0)
+        # full precision whatever autocast the caller runs under: the forecast of a
+        # 1 MB model is not worth the rounding, and the Mamba kernels expect float32
+        with torch.autocast(device_type=meso.device.type, enabled=False):
+            forecast = self.model(context.float()).clamp(-1.0, 1.0)
         return torch.cat([context, forecast.to(meso.dtype)], dim=1)
 
 
@@ -247,6 +266,10 @@ def load_condition_predictor(cfg: TrainCfg, device=None) -> ConditionPredictor:
         if series[key] != data[dit_key]:
             errors.append(f"weather with {key}={series[key]!r}, the DiT reads it with "
                           f"data.params.{dit_key}={data[dit_key]!r}")
+    if series.get("nan_options", SPATIAL) != data.nan_options:
+        errors.append(f"weather with the missing values filled with nan_options="
+                      f"{series.get('nan_options', SPATIAL)!r}, the DiT reads it with "
+                      f"{data.nan_options!r} (preprocessing.nan_options)")
     cond_stats_path = Path(project_path(data.cond_stats_json))
     if cond_stats_path.is_file() and not errors:
         cond_stats = json.loads(cond_stats_path.read_text())
@@ -267,4 +290,47 @@ def load_condition_predictor(cfg: TrainCfg, device=None) -> ConditionPredictor:
 
     logger.info(f"condition predictor {arch['name']} from {path}: "
                 f"{arch['n_context']} -> {arch['n_predict']} frames, meso_agg={series['meso_agg']}")
-    return ConditionPredictor(model, arch["n_context"], arch["n_predict"]).to(device)
+    predictor = ConditionPredictor(model, arch["n_context"], arch["n_predict"]).to(device)
+    predictor.path = path
+    predictor.info = {"path": path, "arch": arch["name"], "meso_agg": series["meso_agg"],
+                      "n_context": arch["n_context"], "n_predict": arch["n_predict"],
+                      "trained_on_dataset": trained_on or None,
+                      "val_metrics": ckpt.get("val_metrics")}
+    return predictor
+
+
+# ================================ WEATHER SOURCE ================================
+
+def load_weather_source(cfg: TrainCfg, device=None) -> Optional[ConditionPredictor]:
+    """
+    The frozen predictor of diffusion.weather, or None when the DiT reads the
+    observed weather (source 'ground_truth'). All the checks of
+    load_condition_predictor apply; among them the windows: a DiT rebuilt at another
+    length (extreme, seasonal without --autoregressive) does not fit a predictor that
+    forecasts 20 frames from 10, and the error says so.
+    """
+    if cfg.diffusion.weather.source == "ground_truth":
+        return None
+    return load_condition_predictor(cfg, device)
+
+
+def apply_weather(weather: Optional[ConditionPredictor], batch: dict) -> dict:
+    """
+    The batch with meso_condition_image replaced by the predictor's output: observed
+    for the context frames, forecast for the predicted ones. With weather=None (source
+    'ground_truth') the batch itself. The batch given is not modified.
+    """
+    if weather is None:
+        return batch
+    meso = batch["meso_condition_image"]
+    device = next(weather.parameters()).device
+    forecast = weather(meso.to(device))
+    return {**batch, "meso_condition_image": forecast.to(device=meso.device, dtype=meso.dtype)}
+
+
+def weather_info(cfg: TrainCfg, weather: Optional[ConditionPredictor]) -> dict:
+    """What training_info.json says about the weather the DiT is conditioned on."""
+    if weather is None:
+        return {"source": cfg.diffusion.weather.source}
+    return {"source": cfg.diffusion.weather.source,
+            **{k: (relative_to_project(v) if k == "path" else v) for k, v in weather.info.items()}}

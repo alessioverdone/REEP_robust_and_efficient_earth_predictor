@@ -8,6 +8,10 @@ from typing import Any, ClassVar, Optional, Union
 from omegaconf import DictConfig, OmegaConf
 from omegaconf.errors import OmegaConfBaseException
 
+from src.dataset.nan_fill import NAN_OPTIONS, nan_suffix
+from src.utils.autoencoder_runs import (MAE_KEYS, find_by_project, locate_run, read_run,
+                                        run_autoencoder)
+
 # Schema tipizzato della configurazione (vedi registry/configurations/configuration_0.yaml).
 #
 # Convenzioni:
@@ -68,6 +72,7 @@ _RESOLVERS = {
     "tuple": lambda *args: tuple(args),                 # accelerate.optimizer.params.betas
     "floordiv": lambda a, b: a // b,
     "sub": lambda a, b: a - b,                          # condition.n_context
+    "nan_suffix": nan_suffix,                           # preprocessing.name
     "first_stage_down_ratio": _first_stage_down_ratio,
 }
 for _name, _fn in _RESOLVERS.items():
@@ -140,10 +145,11 @@ class PathsCfg:
 @dataclass
 class PreprocessingCfg:
     # Folder under data/preprocessed/. The default encodes limit and seed
-    # (n0 = all the cubes); give it a name of your own when changing other
+    # (n0 = all the cubes) and, when nan_options is not the default, a suffix
+    # (n0_s0_temporal); give it a name of your own when changing other
     # parameters. The preprocessing refuses to overwrite a folder that already
     # holds a dataset unless --overwrite is passed.
-    name: str = "n${.limit}_s${.seed}"
+    name: str = "n${.limit}_s${.seed}${nan_suffix:${.nan_options}}"
     raw_dir: str = "${paths.raw_dir}"                   # derived
 
     # Cube selection. 0 = all the cubes in raw_dir. Otherwise `limit` cubes
@@ -169,9 +175,23 @@ class PreprocessingCfg:
     n_bands: int = "${data.params.n_channels}"          # derived
     dtype: str = "float16"                              # dtype of the .npy files
 
+    # How the missing values (NaN) of highresdynamic and mesodynamic are filled, in
+    # the preprocessing AND in the dataloader of the training and the test splits
+    # (src/dataset/nan_fill.py):
+    #   spatial   the mean of the valid pixels in the 3x3 neighbourhood. A cube with an
+    #             entirely missing image (highres or meso) is dropped.
+    #   temporal  the mean of the same pixel (weather: the same cell, at daily
+    #             resolution) at the adjacent instants: t-1 and t+1, else t-2 and t+2
+    #             (never across the context / target boundary), else the spatial mean,
+    #             else 0 after the normalization. No cube is dropped for an empty image.
+    nan_options: str = "spatial"
+    # first instants of every cube read as context (derived); with nan_options=temporal
+    # the target starts here and an instant never uses one of the other segment
+    n_context: int = "${sub:${data.params.T},${data.params.noise_image_num}}"
+
     # Quality filters (see the docstring of preprocessing.py)
     drop_threshold: float = 0.5                         # max fraction of missing values in a kept frame
-    keep_empty_frame_cubes: bool = False                # true = drop only the empty frame, not the cube
+    keep_empty_frame_cubes: bool = False                # true = drop only the empty frame, not the cube (spatial only)
     drop_static_nan_frac: Optional[float] = None        # drop cubes whose DEM has more missing pixels
 
     # Execution
@@ -183,7 +203,74 @@ class PreprocessingCfg:
 # ============================================= AUTOENCODER =============================================
 
 @dataclass
+class AutoencoderMAECfg:
+    """
+    Options of autoencoder.type=mae (Masked Autoencoder, src/model/mae/), ignored by the
+    VAE. A MAE is trained in two runs of run_autoencoder_train.py:
+
+      1. stage=pretrain: the MAE objective, mask_ratio of the patches hidden from the
+         encoder, loss only on the hidden ones. The result is NOT a usable first stage
+         (a pretrained MAE reconstructs badly with no mask).
+      2. stage=finetune, init_from=<the pretrain run>: starts from its WEIGHTS only
+         (new optimizer, new lr schedule, epoch 0), the mask goes from mask_ratio to 0 in
+         mask_ramp_epochs and the loss covers every patch. This run is the first stage
+         the diffusion model loads.
+
+    Without init_from the finetune starts from random weights: a ViT autoencoder with no
+    pretraining, useful to tell whether the pretraining pays off.
+    The latent is latent_channels x (resize / down_ratio)^2 (autoencoder.latent_channels
+    and autoencoder.down_ratio: patch_size = down_ratio); embed_dim only sets the width of
+    the transformer tokens, the bottleneck brings them down to latent_channels.
+    """
+    STAGES: ClassVar[tuple] = ("pretrain", "finetune")
+    AMPS: ClassVar[tuple] = ("no", "bf16", "fp16")
+
+    stage: str = "pretrain"
+    # Weights the run starts from: a checkpoint file or the folder of an autoencoder
+    # run (its checkpoints/best.pt). Weights only, see above. null = random.
+    init_from: Optional[str] = None
+
+    # architecture (the part that does not set the latent size)
+    embed_dim: int = 512
+    depth: int = 8
+    num_heads: int = 8
+    decoder_embed_dim: int = 256
+    decoder_depth: int = 4
+    decoder_num_heads: int = 8
+    mlp_ratio: float = 4.0
+    use_checkpoint: bool = False            # gradient checkpointing: less memory, ~30% slower
+
+    # Fraction of the patches hidden from the encoder. pretrain: constant. finetune: the
+    # value of epoch 0, brought linearly to 0 over mask_ramp_epochs (0 = no ramp, mask 0
+    # from the start).
+    mask_ratio: float = 0.75
+    mask_ramp_epochs: int = 8
+
+    # optimization: AdamW, linear warmup + cosine, updated at every iteration. lr null =
+    # blr * batch_size / 256 (rule of the original MAE). Typical finetune: lr 1e-4,
+    # warmup_epochs 1. autoencoder.num_epochs and batch_size are the ones of the run.
+    blr: float = 6e-4
+    lr: Optional[float] = None
+    min_lr: float = 1e-6
+    warmup_epochs: float = 5.0
+    weight_decay: float = 0.05
+    amp: str = "bf16"                       # no | bf16 | fp16 (CUDA only)
+
+
+@dataclass
 class AutoencoderCfg:
+    # 'vae': AutoencoderKL (convolutional). 'mae': Masked Autoencoder (ViT), see
+    # AutoencoderMAECfg. The diffusion model takes the same type, see FirstStageCfg.
+    type: str = "vae"
+
+    # Shape of the latent, the same two fields for both types: latent_channels (below) and
+    # down_ratio, the spatial compression, so the latent is latent_channels x
+    # (resize / down_ratio)^2. vae: must be 2 ** (len(block_out_channels) - 1), one stride-2
+    # convolution per block but the last. mae: it is the patch_size.
+    down_ratio: int = 4
+
+    mae: AutoencoderMAECfg = field(default_factory=AutoencoderMAECfg)
+
     # Cartella prodotta da preprocessing.py (derivata: vedi PathsCfg)
     preprocessed_dir: str = "${paths.preprocessed_dir}"
 
@@ -212,13 +299,13 @@ class AutoencoderCfg:
     num_epochs: int = 100
     lr: float = 1e-3
 
-    # Architettura del VAE. E' l'unica fonte: la fase 2 (diffusion) non la
+    # Architettura del VAE (solo type=vae). E' l'unica fonte: la fase 2 (diffusion) non la
     # ridichiara, la legge da qui per interpolazione -- vedi VAEParams -- cosi'
-    # le due fasi non possono divergere.
+    # le due fasi non possono divergere. Quella del MAE sta in `mae`.
     block_out_channels: list[int] = field(default_factory=lambda: [64, 128, 256])
     layers_per_block: int = 2
     norm_num_groups: int = 32
-    latent_channels: int = 4                # canali del latente su cui lavora il DiT
+    latent_channels: int = 4                # canali del latente su cui lavora il DiT (vae e mae)
 
     # Outputs: every run writes ONLY into <outputs_dir>/<start timestamp>/
     # (artifacts/, checkpoints/, results/), see src/training/run_outputs.py.
@@ -353,6 +440,8 @@ class ConditionCfg:
     # forecast of this model the two must be equal (load_condition_predictor
     # checks it).
     meso_agg: str = "mean"
+    # how the missing values of the weather are filled (derived from the preprocessing)
+    nan_options: str = "${preprocessing.nan_options}"
     # Labels of the channels of mesodynamic, in order (EarthNet2021: RR, PP,
     # TG, TN, TX). Used only to name metrics and plots: with a different number
     # of channels (data.params.meso_channels) generic names are used instead
@@ -501,16 +590,27 @@ class ConditionerCfg:
 
 # --------------------------------------------- first stage ---------------------------------------------
 # Il first stage (congelato) codifica le immagini nel latente su cui lavora il
-# DiT. Due varianti, scelte con `type`, con parametri diversi:
+# DiT: l'autoencoder addestrato dalla fase 1. Due varianti, con params diversi:
 #   - 'vae': AutoencoderKL, costruito da build_first_stage_model();
-#   - 'mae': Masked Autoencoder, costruito da mae/first_stage.py.
-# Lo schema giusto viene scelto da load_config() / update_config() in base a
-# `type`, cosi' i params dell'una non vengono validati con lo schema dell'altra.
+#   - 'mae': Masked Autoencoder, costruito da src/model/mae/first_stage.py.
+# Il tipo e i params si LEGGONO dalla sezione `autoencoder` (sono derivati, nel yaml non
+# si scrivono): quello che la fase 1 ha addestrato e' quello che la fase 2 ricostruisce.
+# Quale checkpoint si carica lo dicono, in ordine di precedenza:
+#   1. pretrained_path: il best.pt di un run, o la cartella del run;
+#   2. project_name: l'ultimo run completato con quel run.project_name;
+#   3. 'latest' (default): l'ultimo run completato dello stesso tipo e della stessa
+#      architettura di `autoencoder`, sullo stesso dataset e alla stessa risoluzione.
+# Nei casi 1 e 2 il run e' quello che comanda: tipo e params si leggono dal suo
+# artifacts/config.json (e run_dir ne tiene il percorso), non da `autoencoder`.
+# Lo schema giusto viene scelto da load_config() / update_config() in base al tipo, cosi'
+# i params dell'una non vengono validati con lo schema dell'altra.
 
 @dataclass
 class FirstStageCfg:
-    type: str = "vae"                                   # 'vae' | 'mae'
-    pretrained_path: str = ""
+    type: str = "vae"                                   # derivato da autoencoder.type: 'vae' | 'mae'
+    pretrained_path: str = "latest"                     # 'latest' | best.pt | cartella di un run
+    project_name: Optional[str] = None                  # run.project_name del run dell'autoencoder
+    run_dir: Optional[str] = None                       # derivato: il run che comanda tipo e params
 
 
 @dataclass
@@ -546,24 +646,27 @@ class VAEFirstStageCfg(FirstStageCfg):
 
 @dataclass
 class MAEParams:
-    # Il checkpoint porta con se' gli iperparametri del MAE: se questi sono
-    # diversi, build_mae_first_stage() solleva un errore.
+    # Derivati dalla sezione `autoencoder` come VAEParams. Il checkpoint porta con
+    # se' gli iperparametri del MAE: se sono diversi, build_mae_first_stage() solleva
+    # un errore.
     img_size: int = "${data.params.resize}"             # derivato
     in_channels: int = "${data.params.n_channels}"      # derivato
-    patch_size: int = 4
-    embed_dim: int = 512
-    depth: int = 8
-    num_heads: int = 8
-    decoder_embed_dim: int = 256
-    decoder_depth: int = 4
-    decoder_num_heads: int = 8
-    latent_channels: int = 4
+    patch_size: int = "${autoencoder.down_ratio}"
+    latent_channels: int = "${autoencoder.latent_channels}"
+    embed_dim: int = "${autoencoder.mae.embed_dim}"
+    depth: int = "${autoencoder.mae.depth}"
+    num_heads: int = "${autoencoder.mae.num_heads}"
+    decoder_embed_dim: int = "${autoencoder.mae.decoder_embed_dim}"
+    decoder_depth: int = "${autoencoder.mae.decoder_depth}"
+    decoder_num_heads: int = "${autoencoder.mae.decoder_num_heads}"
+    mlp_ratio: float = "${autoencoder.mae.mlp_ratio}"
 
 
 @dataclass
 class MAEFirstStageCfg(FirstStageCfg):
     type: str = "mae"
-    pretrained_path: str = "checkpoints_mae_T10/best_finetune.pt"
+    # Solo un run di finetune e' un first stage utilizzabile (vedi AutoencoderMAECfg)
+    pretrained_path: str = "latest"
     params: MAEParams = field(default_factory=MAEParams)
 
 
@@ -674,6 +777,34 @@ class SamplerCfg:
 # ------------------------------------------------------------------------------------------------------
 
 @dataclass
+class WeatherCfg:
+    # Where the DiT gets the weather (meso_condition_image) of the frames it has to
+    # predict. The weather of the context frames is always the observed one.
+    #   "ground_truth": the weather observed in the cube, also for the predicted frames
+    #                   (what the model has always done)
+    #   "condition":    the forecast of the Condition Predictor (Mamba, see the
+    #                   `condition` section), made from the observed weather of the
+    #                   context frames; the observed weather of the future is never read
+    # It holds for the training and the validation of phase 2 and for the inference
+    # scripts (inference_visualization.py, evaluate_ens.py), which read it from the
+    # config of the run and can override it (--weather-source, --weather-checkpoint).
+    # With "condition" the weather must be read as the predictor was trained on:
+    # data.params.meso_agg = condition.meso_agg, same dataset, same frames and cells
+    # (load_condition_predictor checks it and stops otherwise). The EarthNet splits
+    # with other windows than 10 -> 20 frames (extreme, seasonal with long_window)
+    # are not supported: the predictor forecasts 20 frames from 10.
+    source: str = "ground_truth"
+    # The predictor used with source="condition": a best.pt, or "latest" = the best.pt
+    # of the most recent completed condition run that fits this dataset and weather.
+    # null = condition.pretrained_path. A "latest" is replaced by the path actually used,
+    # in the field it was read from (this one, or condition.pretrained_path when null), so
+    # the config saved in the run says which Mamba it was trained or evaluated with.
+    condition_path: Optional[str] = None
+
+    SOURCES: ClassVar[tuple[str, ...]] = ("ground_truth", "condition")
+
+
+@dataclass
 class DiffusionCfg:
     # MODIFICA 4. Il DiT lavora su z * scale_factor e assume che quei valori
     # abbiano varianza ~1: e' l'ipotesi con cui sono tarati i sigma e la loss.
@@ -730,6 +861,7 @@ class DiffusionCfg:
     img_log_step_inteval: int = 1000000
     log_keys: list[str] = field(default_factory=lambda: ["txt"])   # TODO
 
+    weather: WeatherCfg = field(default_factory=WeatherCfg)
     network_config: NetworkCfg = field(default_factory=NetworkCfg)
     network_wrapper: str = "sgm.modules.diffusionmodules.wrappers.DiTWrapper"
     compile_model: bool = False
@@ -802,6 +934,8 @@ class DataParams:
     meso_agg: str = "last"
     # 'all' = 30 step (serve al DiT); 'future' = solo i 20 target
     meso_time_span: str = "all"
+    # how the missing values are filled (derived from the preprocessing)
+    nan_options: str = "${preprocessing.nan_options}"
 
     # dataloader
     batch_size: int = 8
@@ -989,16 +1123,100 @@ class TrainCfg:
 # chiavi a ogni assegnazione, quindi un refuso fa fallire subito il lancio.
 
 _FIRST_STAGE_TYPE_KEY = "diffusion.first_stage_config.type"
+_AUTOENCODER_TYPE_KEY = "autoencoder.type"
+# fields of the first stage that are choices of the user, not part of the variant's schema
+_FIRST_STAGE_KEPT_FIELDS = ("pretrained_path", "project_name", "run_dir")
+
+
+def _source_first_stage_type(source: DictConfig) -> Optional[str]:
+    """
+    The first stage variant a source asks for: its own first_stage_config.type if it says
+    one, otherwise autoencoder.type, from which the first stage is derived.
+    """
+    return (OmegaConf.select(source, _FIRST_STAGE_TYPE_KEY)
+            or OmegaConf.select(source, _AUTOENCODER_TYPE_KEY))
+
+
+def _new_first_stage_node(cfg: DictConfig, fs_type: str) -> None:
+    """Replaces the first_stage_config node with the defaults of the variant `fs_type`."""
+    if fs_type not in FIRST_STAGE_SCHEMAS:
+        raise ValueError(f"{_AUTOENCODER_TYPE_KEY} deve essere uno di "
+                         f"{sorted(FIRST_STAGE_SCHEMAS)}, non {fs_type!r}")
+    kept = {key: cfg.diffusion.first_stage_config[key] for key in _FIRST_STAGE_KEPT_FIELDS}
+    cfg.diffusion.first_stage_config = FIRST_STAGE_SCHEMAS[fs_type]()
+    for key, value in kept.items():
+        cfg.diffusion.first_stage_config[key] = value
 
 
 def _set_first_stage_schema(cfg: DictConfig, fs_type: Optional[str]) -> None:
     """Sostituisce il nodo first_stage_config con lo schema della variante `fs_type`."""
     if fs_type is None or fs_type == cfg.diffusion.first_stage_config.type:
         return
-    if fs_type not in FIRST_STAGE_SCHEMAS:
-        raise ValueError(f"{_FIRST_STAGE_TYPE_KEY} deve essere uno di "
-                         f"{sorted(FIRST_STAGE_SCHEMAS)}, non {fs_type!r}")
-    cfg.diffusion.first_stage_config = FIRST_STAGE_SCHEMAS[fs_type]()
+    _new_first_stage_node(cfg, fs_type)
+
+
+def _project_relative(path: Union[str, Path]) -> str:
+    """`path` relative to the project root when it is inside it (config files move between machines)."""
+    path = Path(path).resolve()
+    try:
+        return path.relative_to(PROJECT_DIR).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _first_stage_from_autoencoder(auto: dict) -> tuple[str, dict]:
+    """(type, params) of the first stage that rebuilds the autoencoder an `autoencoder` section describes."""
+    kind = auto.get("type") or "vae"
+    params = {"latent_channels": auto["latent_channels"]}
+    if kind == "mae":
+        params["patch_size"] = auto["down_ratio"]
+        params.update({key: auto["mae"][key] for key in MAE_KEYS})
+    else:
+        params.update({"block_out_channels": list(auto["block_out_channels"]),
+                       "layers_per_block": auto["layers_per_block"],
+                       "norm_num_groups": auto["norm_num_groups"]})
+    return kind, params
+
+
+def _bind_first_stage(cfg: DictConfig) -> None:
+    """
+    Points diffusion.first_stage_config at the autoencoder run it names, when it names
+    one. pretrained_path (a best.pt or a run folder) wins over project_name; with neither
+    ('latest') the first stage follows the `autoencoder` section and nothing happens here.
+
+    The run decides: the type and the params of the first stage (hence the shape of the
+    latent the DiT works on: in_channels, vae_down_ratio, input_size) are copied from the
+    autoencoder section the run was trained with, and run_dir keeps which run it was.
+    Where the run cannot be found nothing changes: loading the weights then fails with a
+    message that says what was looked for.
+    """
+    fs = cfg.diffusion.first_stage_config
+    outputs_dir = project_path(cfg.autoencoder.outputs_dir)
+    run = None
+    if fs.pretrained_path != "latest":
+        target = project_path(fs.pretrained_path)
+        run_dir = locate_run(target)
+        if run_dir is not None:
+            run = read_run(run_dir)
+        elif not target.exists():
+            return
+    elif fs.project_name:
+        run, _ = find_by_project(outputs_dir, fs.project_name)
+        if run is None:
+            return
+
+    if run is None:
+        if fs.run_dir is not None:
+            # it was bound to a run and no longer is: back to the autoencoder section
+            fs.run_dir = None
+            _new_first_stage_node(cfg, cfg.autoencoder.type)
+        return
+
+    kind, params = _first_stage_from_autoencoder(run_autoencoder(run))
+    _set_first_stage_schema(cfg, kind)
+    for key, value in params.items():
+        cfg.diffusion.first_stage_config.params[key] = value
+    cfg.diffusion.first_stage_config.run_dir = _project_relative(run["dir"])
 
 
 _CONDITION_MODEL_KEY = "condition.model.name"
@@ -1016,7 +1234,7 @@ def _set_condition_model_schema(cfg: DictConfig, name: Optional[str]) -> None:
 
 def _set_variant_schemas(cfg: DictConfig, source: DictConfig) -> None:
     """The variant nodes (first stage, condition model) chosen by `source`, before merging it."""
-    _set_first_stage_schema(cfg, OmegaConf.select(source, _FIRST_STAGE_TYPE_KEY))
+    _set_first_stage_schema(cfg, _source_first_stage_type(source))
     _set_condition_model_schema(cfg, OmegaConf.select(source, _CONDITION_MODEL_KEY))
 
 
@@ -1059,14 +1277,13 @@ def load_config(*paths: Union[str, Path], overrides: Optional[list[str]] = None,
     override_sources = [OmegaConf.from_dotlist(list(overrides))] if overrides else []
 
     cfg = OmegaConf.structured(TrainCfg)
-    # la variante del first stage va scelta PRIMA del merge (vince l'ultima sorgente)
-    for src in sources + override_sources:
-        _set_first_stage_schema(cfg, OmegaConf.select(src, _FIRST_STAGE_TYPE_KEY))
     if drop_unknown:
         # solo i file: gli override sono scritti a mano, un refuso li' deve fallire
         filtered = []
         for path, src in zip(paths, sources):
-            # the condition model of this file decides which of its params are known
+            # the first stage and the condition model of this file decide which of its
+            # params are known
+            _set_first_stage_schema(cfg, _source_first_stage_type(src))
             _set_condition_model_schema(cfg, OmegaConf.select(src, _CONDITION_MODEL_KEY))
             kept, dropped = known_keys_only(OmegaConf.to_container(src), cfg)
             if dropped:
@@ -1074,11 +1291,14 @@ def load_config(*paths: Union[str, Path], overrides: Optional[list[str]] = None,
             filtered.append(OmegaConf.create(kept))
         sources = filtered
     # same result as OmegaConf.merge(cfg, *sources, *override_sources), with the
-    # condition model chosen before each source is merged
+    # first stage and the condition model chosen before each source is merged (a source
+    # that changes autoencoder.type brings the first stage along)
     for src in sources + override_sources:
+        _set_first_stage_schema(cfg, _source_first_stage_type(src))
         _set_condition_model_schema(cfg, OmegaConf.select(src, _CONDITION_MODEL_KEY))
         cfg.merge_with(src)
 
+    _bind_first_stage(cfg)
     validate_config(cfg)
     return cfg  # type: ignore[return-value]
 
@@ -1097,6 +1317,7 @@ def _merge_into(cfg: TrainCfg, source: DictConfig) -> TrainCfg:
     """Merge sul posto di `source` in `cfg` (chiavi e tipi controllati), poi validate_config()."""
     _set_variant_schemas(cfg, source)
     cfg.merge_with(source)
+    _bind_first_stage(cfg)
     validate_config(cfg)
     return cfg
 
@@ -1337,12 +1558,17 @@ def validate_config(cfg: TrainCfg) -> None:
         "diffusion.network_config.params.time_embed_repeat": ("repeat", "interleave"),
         "diffusion.denoiser_config.params.weighting_config.params.mode": ("min", "max"),
         _FIRST_STAGE_TYPE_KEY: tuple(FIRST_STAGE_SCHEMAS),
+        _AUTOENCODER_TYPE_KEY: tuple(FIRST_STAGE_SCHEMAS),
+        "autoencoder.mae.stage": AutoencoderMAECfg.STAGES,
+        "autoencoder.mae.amp": AutoencoderMAECfg.AMPS,
         "autoencoder.save_best_by": ("loss", "mse", "psnr", "ssim"),
         "diffusion.save_best_by": DiffusionCfg.SAVE_BEST_BY,
+        "diffusion.weather.source": WeatherCfg.SOURCES,
         "data.params.meso_agg": ("last", "first", "mean", "sum"),
         "data.params.meso_time_span": ("all", "future"),
         _CONDITION_MODEL_KEY: tuple(CONDITION_MODEL_SCHEMAS),
         "condition.meso_agg": ConditionCfg.MESO_AGGS,
+        "preprocessing.nan_options": NAN_OPTIONS,
     }
     if cfg.condition.model.name == "S_Mamba":
         choices["condition.model.params.activation"] = ("gelu", "relu")
@@ -1365,6 +1591,9 @@ def validate_config(cfg: TrainCfg) -> None:
         "autoencoder.image_size": data.resize,
         "preprocessing.check_frames": data.T,
         "preprocessing.n_bands": data.n_channels,
+        "preprocessing.n_context": data.T - data.noise_image_num,
+        "data.params.nan_options": cfg.preprocessing.nan_options,
+        "condition.nan_options": cfg.preprocessing.nan_options,
         # the condition predictor reads the weather of the same frames and cells as the DiT
         "condition.T": data.T,
         "condition.n_predict": data.noise_image_num,
@@ -1374,16 +1603,30 @@ def validate_config(cfg: TrainCfg) -> None:
         "condition.center_crop": data.meso_center_crop,
     }
     # I params del first stage vengono dalla sezione `autoencoder`: la fase 2
-    # deve ricostruire lo STESSO modello che la fase 1 ha addestrato.
-    if first_stage.type == "vae":
-        auto = cfg.autoencoder
-        derived.update({
-            "diffusion.first_stage_config.params.latent_channels": auto.latent_channels,
-            "diffusion.first_stage_config.params.block_out_channels": auto.block_out_channels,
-            "diffusion.first_stage_config.params.layers_per_block": auto.layers_per_block,
-            "diffusion.first_stage_config.params.norm_num_groups": auto.norm_num_groups,
-            "diffusion.first_stage_config.params.image_size": data.resize,
-        })
+    # deve ricostruire lo STESSO modello che la fase 1 ha addestrato. Fa eccezione il
+    # first stage legato a un run (run_dir), che li prende dal config di quel run.
+    auto = cfg.autoencoder
+    if first_stage.run_dir is None:
+        if first_stage.type != auto.type:
+            errors.append(f"{_FIRST_STAGE_TYPE_KEY}={first_stage.type!r} incoerente con "
+                          f"autoencoder.type={auto.type!r}: il first stage e' derivato, "
+                          f"meglio non fissarlo a mano")
+        elif first_stage.type == "vae":
+            derived.update({
+                "diffusion.first_stage_config.params.latent_channels": auto.latent_channels,
+                "diffusion.first_stage_config.params.block_out_channels": auto.block_out_channels,
+                "diffusion.first_stage_config.params.layers_per_block": auto.layers_per_block,
+                "diffusion.first_stage_config.params.norm_num_groups": auto.norm_num_groups,
+                "diffusion.first_stage_config.params.image_size": data.resize,
+            })
+        else:
+            derived.update({
+                "diffusion.first_stage_config.params.latent_channels": auto.latent_channels,
+                "diffusion.first_stage_config.params.patch_size": auto.down_ratio,
+                "diffusion.first_stage_config.params.img_size": data.resize,
+                **{f"diffusion.first_stage_config.params.{key}": auto.mae[key]
+                   for key in MAE_KEYS},
+            })
     for key, expected in derived.items():
         value = OmegaConf.select(cfg, key)
         if value != expected:
@@ -1493,6 +1736,34 @@ def validate_config(cfg: TrainCfg) -> None:
             errors.append("test_eval.batch_size must be >= 1 (or null)")
         if test_eval.export_cubes < 0:
             errors.append("test_eval.export_cubes must be >= 0")
+    if auto.down_ratio < 1:
+        errors.append(f"autoencoder.down_ratio={auto.down_ratio} must be >= 1")
+    elif auto.type == "vae" and auto.down_ratio != 2 ** (len(auto.block_out_channels) - 1):
+        errors.append(f"autoencoder.down_ratio={auto.down_ratio} incoerente con "
+                      f"block_out_channels={list(auto.block_out_channels)}: un VAE con {len(auto.block_out_channels)} "
+                      f"blocchi comprime di {2 ** (len(auto.block_out_channels) - 1)} "
+                      f"(un conv di stride 2 per ogni blocco tranne l'ultimo)")
+    if auto.type == "mae":
+        mae = auto.mae
+        for name in ("embed_dim", "decoder_embed_dim"):
+            if mae[name] % 4:
+                errors.append(f"autoencoder.mae.{name}={mae[name]} must be a multiple of 4 "
+                              f"(sin-cos positional embedding: half of it for each axis, in pairs)")
+        for dim, heads in (("embed_dim", "num_heads"), ("decoder_embed_dim", "decoder_num_heads")):
+            if mae[heads] < 1 or mae[dim] % mae[heads]:
+                errors.append(f"autoencoder.mae.{dim}={mae[dim]} not divisible by "
+                              f"{heads}={mae[heads]}")
+        if mae.depth < 1 or mae.decoder_depth < 1:
+            errors.append("autoencoder.mae.depth and decoder_depth must be >= 1")
+        if not 0 <= mae.mask_ratio < 1:
+            errors.append(f"autoencoder.mae.mask_ratio={mae.mask_ratio} must be >= 0 and < 1")
+        if mae.mask_ramp_epochs < 0 or mae.warmup_epochs < 0:
+            errors.append("autoencoder.mae.mask_ramp_epochs and warmup_epochs must be >= 0")
+        if mae.lr is not None and mae.lr <= 0 or mae.blr <= 0 or mae.min_lr < 0:
+            errors.append("autoencoder.mae.lr, blr must be > 0 and min_lr >= 0")
+        if mae.stage == "pretrain" and mae.mask_ratio == 0:
+            errors.append("autoencoder.mae.stage=pretrain with mask_ratio=0 has nothing to "
+                          "predict: the loss is only on the hidden patches")
     if cfg.autoencoder.early_stopping_patience < 0 or cfg.autoencoder.early_stopping_min_delta < 0:
         errors.append("autoencoder.early_stopping_patience and "
                       "autoencoder.early_stopping_min_delta must be >= 0")

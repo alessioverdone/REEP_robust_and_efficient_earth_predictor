@@ -23,7 +23,11 @@ highresdynamic
     Prime 4 bande (blue, green, red, NIR), primi 30 istanti, layout portato a
     (T, C, H, W). I valori mancanti sono riempiti con la media dell'intorno 3x3
     iterata (stessa fill_spatial del preprocessing) e la normalizzazione usa i
-    lo/hi per banda salvati in stats.json:
+    lo/hi per banda salvati in stats.json. Con nan_options="temporal" (config
+    preprocessing.nan_options) un valore mancante prende invece la media dello
+    stesso pixel agli istanti adiacenti (t+-1, poi t+-2, senza attraversare il
+    confine contesto / target, poi la media 3x3, poi 0 normalizzato), cosi' anche
+    un'immagine interamente vuota viene ricostruita (src/dataset/nan_fill.py):
 
         x_norm = 2 * (x - lo) / (hi - lo) - 1,  poi clip in [-1, 1]
 
@@ -46,6 +50,10 @@ mesodynamic
     Allineamento spaziale: dei 80x80 pixel si tengono solo i 4 centrali (crop
     2x2), mediati tra loro, perche' e' quella la porzione che copre il minicubo
     ad alta risoluzione. Risultato: (T, 5).
+    Con nan_options="temporal" le celle mancanti del crop sono riempite PRIMA della
+    media, a risoluzione giornaliera: media della stessa cella ai giorni adiacenti
+    (+-1, poi +-2, senza attraversare il giorno n_context * 5), poi la media delle
+    celle, poi (se il giorno manca ancora) la media dell'intera griglia 80x80.
     Con meso_time_span="future" si restituiscono solo i 20 passi allineati ai 20
     frame target; il default "all" restituisce tutti e 30 i passi, che e' quello
     che il DiT si aspetta (climate_var deve avere T = image_time_length).
@@ -108,6 +116,8 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from src.dataset.dataset_info import load_dataset_info, split_files
+from src.dataset.nan_fill import (NAN_OPTIONS, SPATIAL, TEMPORAL, check_nan_options, fill_highres,
+                                   fill_meso_cells, fill_spatial, regional_mean_fill)
 
 # Niente print: tutto passa da qui, cosi' finisce anche nel file di log che il
 # run aggancia al logger root (artifacts/train.log, vedi src/training/runtime.py).
@@ -150,54 +160,9 @@ def location_of(path: Path) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Riempimento dei valori mancanti (identico a preprocessing.py)
+# Riempimento dei valori mancanti: fill_spatial / fill_temporal vivono in
+# src/dataset/nan_fill.py, condiviso con il preprocessing e con le serie meteo
 # ---------------------------------------------------------------------------
-def _box_sum3(a: np.ndarray) -> np.ndarray:
-    """Somma sull'intorno 3x3 (centro incluso) di uno stack (K, H, W)."""
-    _, h, w = a.shape
-    p = np.pad(a, ((0, 0), (1, 1), (1, 1)))
-    out = np.zeros_like(a)
-    for dy in range(3):
-        for dx in range(3):
-            out += p[:, dy : dy + h, dx : dx + w]
-    return out
-
-
-def fill_spatial(x: np.ndarray, max_iter: int = 256) -> int:
-    """
-    Riempie in place i valori non finiti di x (T, B, H, W): ogni pixel mancante
-    prende la media dei pixel validi nel suo intorno 3x3, iterando finche' le
-    chiazze non si chiudono. Ritorna il numero di valori rimasti non riempibili
-    (slice interamente mancanti), che il chiamante azzera.
-    """
-    k = x.reshape(-1, x.shape[2], x.shape[3])  # vista (T*B, H, W)
-    bad = ~np.isfinite(k)
-    idx = np.where(bad.reshape(k.shape[0], -1).any(axis=1))[0]
-    if idx.size == 0:
-        return 0
-
-    sub = np.array(k[idx], dtype=np.float32)
-    m = ~np.isfinite(sub)
-
-    vals = np.where(m, 0.0, sub).astype(np.float32)
-    valid = (~m).astype(np.float32)
-
-    for _ in range(max_iter):
-        if not m.any():
-            break
-        s = _box_sum3(vals)
-        n = _box_sum3(valid)
-        fillable = m & (n > 0)
-        if not fillable.any():
-            break  # nessun vicino valido: slice interamente mancante
-        vals[fillable] = s[fillable] / n[fillable]
-        valid[fillable] = 1.0
-        m &= ~fillable
-
-    unfixable = int(m.sum())
-    vals[m] = np.nan  # buchi non chiusi: li azzera il chiamante
-    k[idx] = vals
-    return unfixable
 
 
 def minmax_pm1(x: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
@@ -215,13 +180,17 @@ def load_highres_dynamic(
     path: Path,
     n_bands: int = 4,
     n_time: int = 30,
+    n_context: Optional[int] = None,
+    nan_options: str = SPATIAL,
 ) -> Tuple[np.ndarray, int]:
     """
     highresdynamic (H, W, C, T) -> (T, n_bands, H, W) float32, piu' il numero di
-    valori che fill_spatial non e' riuscito a riempire.
+    valori che non e' riuscito a riempire.
 
-    I buchi sparsi sono chiusi dall'interpolazione 3x3, esattamente come nel
-    preprocessing. Quello che resta non finito (immagini interamente vuote) NON
+    I buchi sono chiusi come nel preprocessing: nan_options="spatial" con
+    l'interpolazione 3x3, "temporal" con la media degli istanti adiacenti dello
+    stesso segmento (contesto [0, n_context), target dopo), poi 3x3 su quello che
+    resta (src/dataset/nan_fill.py). Quello che resta non finito (immagini interamente vuote) NON
     viene toccato qui: lo azzera il chiamante *dopo* la normalizzazione, cosi'
     un buco residuo finisce a 0 in [-1,1], cioe' a meta' scala, che e' la stessa
     convenzione di write_chunk() nel preprocessing. Azzerarlo prima lo manderebbe
@@ -231,7 +200,8 @@ def load_highres_dynamic(
     """
     with np.load(path) as z:
         hd = z[HIGHRES_DYNAMIC_KEY]
-    return highres_dynamic_from_array(hd, path, n_bands=n_bands, n_time=n_time)
+    return highres_dynamic_from_array(hd, path, n_bands=n_bands, n_time=n_time,
+                                      n_context=n_context, nan_options=nan_options)
 
 
 def highres_dynamic_from_array(
@@ -239,11 +209,13 @@ def highres_dynamic_from_array(
     source: Any,
     n_bands: int = 4,
     n_time: int = 30,
+    n_context: Optional[int] = None,
+    nan_options: str = SPATIAL,
 ) -> Tuple[np.ndarray, int]:
     """
     The computation of load_highres_dynamic on an array already in memory:
     highresdynamic (H, W, C, T) -> (T, n_bands, H, W) float32 and the number of values
-    fill_spatial could not fill. It serves the cubes read from two files (context and
+    nobody could fill. It serves the cubes read from two files (context and
     target of the EarthNet test splits, see src/dataset/test_cubes.py). `source` only
     names the array in the error messages.
     """
@@ -259,7 +231,11 @@ def highres_dynamic_from_array(
     x = hd[:, :, :n_bands, :n_time].astype(np.float32)      # (H, W, B, T)
     x = np.ascontiguousarray(np.transpose(x, (3, 2, 0, 1)))  # (T, B, H, W)
 
-    unfixable = fill_spatial(x)
+    check_nan_options(nan_options)
+    if nan_options == TEMPORAL and not 0 < (n_context or 0) < n_time:
+        raise ValueError(f"{path}: nan_options='temporal' needs 0 < n_context < n_time, "
+                         f"found n_context={n_context}, n_time={n_time}")
+    unfixable = fill_highres(x, n_context, nan_options)["unfixable"]
     return x, unfixable
 
 
@@ -320,6 +296,8 @@ def load_meso_dynamic(
     steps_per_frame: int = 5,
     center_crop: int = 2,
     agg: str = "last",
+    n_context: Optional[int] = None,
+    nan_options: str = SPATIAL,
 ) -> np.ndarray:
     """
     mesodynamic (H, W, C, T_daily) -> (n_time, n_channels) float32.
@@ -334,6 +312,8 @@ def load_meso_dynamic(
     I NaN si propagano: se dei 4 pixel centrali qualcuno e' valido, la media li
     ignora; se sono tutti mancanti resta NaN, e ad azzerarlo e' il chiamante
     dopo la normalizzazione (quindi a meta' scala, non a fondo scala).
+    Con nan_options="temporal" vedi aggregate_meso: i NaN delle singole celle sono
+    riempiti prima della media, con i giorni adiacenti.
 
     Nessuna normalizzazione: la applica il chiamante con i lo/hi di cond_stats.
     """
@@ -341,7 +321,8 @@ def load_meso_dynamic(
         md = z[MESO_DYNAMIC_KEY]
     return aggregate_meso(md, n_channels=n_channels, n_time=n_time,
                           steps_per_frame=steps_per_frame, center_crop=center_crop,
-                          agg=agg, source=path)
+                          agg=agg, source=path, n_context=n_context,
+                          nan_options=nan_options)
 
 
 def aggregate_meso(
@@ -352,6 +333,8 @@ def aggregate_meso(
     center_crop: int = 2,
     agg: str = "last",
     source: Any = MESO_DYNAMIC_KEY,
+    n_context: Optional[int] = None,
+    nan_options: str = SPATIAL,
 ) -> np.ndarray:
     """
     The computation of load_meso_dynamic on an array already in memory:
@@ -359,7 +342,25 @@ def aggregate_meso(
     the cubes whose weather is split in two files (context and target of the
     EarthNet test splits, see src/dataset/meso_series.py). `source` only names
     the array in the error messages.
+
+    nan_options="temporal" (src/dataset/nan_fill.py), at DAILY resolution:
+      1. right after the crop, every missing cell takes the mean of the same cell
+         at the adjacent days (+-1, then +-2), without ever crossing the day
+         n_context * steps_per_frame, where the target starts (the days of the
+         frames aligned with the images are not special: the neighbours are days);
+      2. mean of the central cells (the nanmean below: a cell still missing is
+         ignored, the others give the spatial mean);
+      3. a day still missing for a variable takes the mean of the whole grid at
+         that day (regional fallback);
+      4. aggregation of the days of the frame, as always.
+    What is still NaN after the aggregation is left to the caller, which sets it
+    to 0 after the normalization.
     """
+    check_nan_options(nan_options)
+    temporal = nan_options == TEMPORAL
+    if temporal and not 0 < (n_context or 0) < n_time:
+        raise ValueError(f"{source}: nan_options='temporal' needs 0 < n_context < n_time, "
+                         f"found n_context={n_context}, n_time={n_time}")
     path = source
     if md.ndim != 4:
         raise ValueError(f"{path}: {MESO_DYNAMIC_KEY} shape inattesa {md.shape}")
@@ -377,6 +378,8 @@ def aggregate_meso(
 
     x = md[:, :, :n_channels, :need].astype(np.float32)   # (H, W, C, need)
     x = center_crop_2d(x, center_crop)                    # (crop, crop, C, need)
+    if temporal:
+        fill_meso_cells(x, n_context * steps_per_frame)
 
     # nanmean su una fetta tutta NaN e' legittimo qui (da' NaN, gestito a valle),
     # ma numpy lo segnala con un RuntimeWarning per ogni chiamata: si silenzia,
@@ -386,6 +389,8 @@ def aggregate_meso(
 
         # Media sui 4 pixel centrali, ignorando eventuali NaN.
         x = np.nanmean(x.reshape(-1, n_channels, need), axis=0)  # (C, need)
+        if temporal:
+            regional_mean_fill(x, md[:, :, :n_channels, :need])
 
         x = x.reshape(n_channels, n_time, steps_per_frame)
         if agg == "mean":
@@ -470,6 +475,8 @@ def _scan_one(path_str: str) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarra
             steps_per_frame=cfg["steps_per_frame"],
             center_crop=cfg["meso_center_crop"],
             agg=cfg["meso_agg"],
+            n_context=cfg["n_context"],
+            nan_options=cfg["nan_options"],
         )
         static, _ = load_highres_static(p)
     except Exception as exc:
@@ -500,6 +507,8 @@ def compute_condition_stats(
     meso_center_crop: int = 2,
     meso_agg: str = "last",
     workers: int = 0,
+    n_context: Optional[int] = None,
+    nan_options: str = SPATIAL,
 ) -> Dict[str, Any]:
     """
     Min/max per banda di mesodynamic (dopo crop 2x2 + aggregazione a 5 giorni) e
@@ -511,6 +520,8 @@ def compute_condition_stats(
         steps_per_frame=steps_per_frame,
         meso_center_crop=meso_center_crop,
         meso_agg=meso_agg,
+        n_context=n_context,
+        nan_options=nan_options,
     )
 
     meso_lo = np.full(meso_channels, np.inf, dtype=np.float64)
@@ -564,6 +575,8 @@ def compute_condition_stats(
         "steps_per_frame": steps_per_frame,
         "meso_center_crop": meso_center_crop,
         "meso_agg": meso_agg,
+        "nan_options": nan_options,
+        "n_context": n_context,
         "normalization": "x_norm = 2*(x - lo)/(hi - lo) - 1, clip [-1,1]",
         "meso": {
             "lo": [float(v) for v in meso_lo],
@@ -597,6 +610,8 @@ def ensure_condition_stats(
     meso_agg: str = "last",
     workers: int = 0,
     force: bool = False,
+    n_context: Optional[int] = None,
+    nan_options: str = SPATIAL,
 ) -> Dict[str, Any]:
     """
     Carica cond_stats.json se c'e' (ed e' coerente), altrimenti lo calcola.
@@ -616,6 +631,10 @@ def ensure_condition_stats(
             and payload.get("steps_per_frame") == steps_per_frame
             and payload.get("meso_center_crop") == meso_center_crop
             and payload.get("meso_agg") == meso_agg
+            # the way the missing values are filled changes the values: a cache
+            # written without the key was computed with the spatial default
+            and payload.get("nan_options", SPATIAL) == nan_options
+            and (nan_options == SPATIAL or payload.get("n_context") == n_context)
             and len(payload.get("meso", {}).get("lo", [])) == meso_channels
             # Anche lo split conta: sono min/max sul train, e un train diverso
             # puo' avere estremi diversi. Senza questo controllo una cache
@@ -628,7 +647,7 @@ def ensure_condition_stats(
             return payload
         logger.warning(
             f"{cache} e' stato prodotto con parametri o split diversi "
-            f"(T/agg/crop/numero di cubi di train): lo ricalcolo."
+            f"(T/agg/crop/nan_options/numero di cubi di train): lo ricalcolo."
         )
 
     logger.info(
@@ -643,6 +662,8 @@ def ensure_condition_stats(
         meso_center_crop=meso_center_crop,
         meso_agg=meso_agg,
         workers=workers,
+        n_context=n_context,
+        nan_options=nan_options,
     )
     # Scrittura atomica: se piu' rank arrivano qui insieme, ognuno scrive il suo
     # temporaneo e l'ultimo os.replace vince. Senza, si otterrebbe un JSON
@@ -703,9 +724,11 @@ class S2DiffusionCubeDataset(Dataset):
         return_paths: bool = False,
         dtype: torch.dtype = torch.float16,
         resize: Optional[int] = None,
+        nan_options: str = SPATIAL,
     ):
         super().__init__()
 
+        self.nan_options = check_nan_options(nan_options)
         if meso_time_span not in ("all", "future"):
             raise ValueError(f"meso_time_span deve essere 'all' o 'future', non {meso_time_span}")
 
@@ -771,7 +794,8 @@ class S2DiffusionCubeDataset(Dataset):
         """The item of a cube whose raw arrays are in memory (see _read_arrays)."""
         # --- highresdynamic: 30 frame nello stesso spazio dell'autoencoder ---
         imgs, unfixable = highres_dynamic_from_array(
-            hd, path, n_bands=self.n_channels, n_time=self.T
+            hd, path, n_bands=self.n_channels, n_time=self.T,
+            n_context=self.n_context, nan_options=self.nan_options,
         )
         imgs = minmax_pm1(imgs, self.highres_lo, self.highres_hi)
 
@@ -788,6 +812,8 @@ class S2DiffusionCubeDataset(Dataset):
             center_crop=self.meso_center_crop,
             agg=self.meso_agg,
             source=path,
+            n_context=self.n_context,
+            nan_options=self.nan_options,
         )
         meso = minmax_pm1(meso, self.meso_lo, self.meso_hi)
         if self.meso_time_span == "future":
@@ -798,7 +824,14 @@ class S2DiffusionCubeDataset(Dataset):
         # per l'interpolazione 3x3 e' un buco che nessun pixel valido raggiunge.
         # Con il filtro sui cubi attivo in preprocessing non dovrebbe succedere,
         # quindi se succede lo si dice.
-        if unfixable:
+        if unfixable and self.nan_options == TEMPORAL:
+            # only where the images around (+-2 instants of the same segment) are
+            # missing at the same pixels too, and there is no valid pixel in the 3x3
+            logger.warning(
+                f"{path.name}: {unfixable} valori di {HIGHRES_DYNAMIC_KEY} senza "
+                f"nessun vicino valido (istanti a +-2 e intorno 3x3), messi a meta' scala."
+            )
+        elif unfixable:
             logger.warning(
                 f"{path.name}: {unfixable} valori di {HIGHRES_DYNAMIC_KEY} non "
                 f"riempibili (immagini interamente mancanti), messi a meta' scala. "
@@ -900,9 +933,11 @@ class S2TemporalDataModule(_DataModuleBase):
         stats_workers: int = 0,
         dtype: torch.dtype = torch.float16,
         debug_first_batch: bool = False,
+        nan_options: str = SPATIAL,
     ):
         super().__init__()
 
+        self.nan_options = check_nan_options(nan_options)
         if isinstance(dtype, str):
             dtype = DTYPE_MAP.get(dtype, getattr(torch, dtype))
         self.dtype = dtype
@@ -984,6 +1019,13 @@ class S2TemporalDataModule(_DataModuleBase):
                 f"cube for missing images, but T={self.T} are read: rerun the "
                 f"preprocessing with the current config."
             )
+        built_with = info.get("preprocessing", {}).get("nan_options", SPATIAL)
+        if built_with != self.nan_options:
+            raise RuntimeError(
+                f"{self.dataset_json} was preprocessed with nan_options={built_with!r}, "
+                f"the dataloader fills the missing values with {self.nan_options!r}: "
+                f"set preprocessing.nan_options={built_with!r} (or rerun the preprocessing)."
+            )
         train = split_files(info,
                             "train",
                             self.data_root)
@@ -1032,9 +1074,10 @@ class S2TemporalDataModule(_DataModuleBase):
             meso_center_crop=self.meso_center_crop,
             meso_agg=self.meso_agg,
             workers=self.stats_workers,
+            n_context=self.T - self.noise_image_num,
+            nan_options=self.nan_options,
         )
-            
-   
+
         common = dict(
             highres_lo=highres_lo,
             highres_hi=highres_hi,
@@ -1052,6 +1095,7 @@ class S2TemporalDataModule(_DataModuleBase):
             meso_time_span=self.meso_time_span,
             dtype=self.dtype,
             resize=self.resize,
+            nan_options=self.nan_options,
         )
 
         self.train_dataset = S2DiffusionCubeDataset(
@@ -1149,6 +1193,8 @@ def main() -> None:
     ap.add_argument("--noise-image-num", type=int, default=20)
     ap.add_argument("--meso-agg", default="last", choices=["mean", "sum", "last", "first"])
     ap.add_argument("--meso-time-span", default="all", choices=["all", "future"])
+    ap.add_argument("--nan-options", default=SPATIAL, choices=list(NAN_OPTIONS),
+                    help="how the missing values are filled (preprocessing.nan_options)")
     ap.add_argument("--workers", type=int, default=0, help="processi per il calcolo delle statistiche")
     ap.add_argument("--compute-cond-stats", action="store_true",
                     help="calcola (o ricalcola) cond_stats.json e termina")
@@ -1178,6 +1224,7 @@ def main() -> None:
         noise_image_num=args.noise_image_num,
         meso_agg=args.meso_agg,
         meso_time_span=args.meso_time_span,
+        nan_options=args.nan_options,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         stats_workers=args.workers,
@@ -1202,6 +1249,8 @@ def main() -> None:
             meso_agg=args.meso_agg,
             workers=args.workers,
             force=True,
+            n_context=args.T - args.noise_image_num,
+            nan_options=args.nan_options,
         )
         return
 

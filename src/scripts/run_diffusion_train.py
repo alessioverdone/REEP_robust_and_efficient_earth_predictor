@@ -14,6 +14,7 @@ from pathlib import Path
 from accelerate.logging import get_logger
 
 from src.config import config_from_cli
+from src.model.condition_utils import load_weather_source
 from src.model.diffusion_utils import (configure_train, describe_run, instantiate_models,
                                        mark_run_ended, prepare_training, setup_dataloader,
                                        train_loop)
@@ -67,6 +68,14 @@ def main(config_file=DEFAULT_CONFIG_FILE,
     # Get model
     model, conditioner, first_stage_model, first_stage_info = instantiate_models(cfg,
                                                                                  rt)
+
+    # Weather of the frames to predict (diffusion.weather): the observed one, or the
+    # forecast of the Condition Predictor. Loaded before the config is saved, so the
+    # path of 'latest' ends up in artifacts/config.yaml.
+    rt.weather = load_weather_source(cfg,
+                                     rt.accelerator.device)
+    logger.info(f"[weather] source={cfg.diffusion.weather.source}"
+                + (f" | predictor {rt.weather.path}" if rt.weather is not None else ""))
 
     # Setup Dataloader
     train_dataloader, val_dataloader, train_len, overrode_max_train_steps = setup_dataloader(cfg,

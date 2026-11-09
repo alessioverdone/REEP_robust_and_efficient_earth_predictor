@@ -52,7 +52,8 @@ are the `preprocessing` section of the config (no command-line defaults):
 | `limit_after_drop` | `false`: `limit` cubes are sampled, then the bad ones are dropped (the dataset ends up smaller); `true`: `limit` counts the cubes left **after** the drop |
 | `val_frac`, `seed` | split **by location** into train / val |
 | `times` | temporal versions of the `.npy` files for the autoencoder (must contain `autoencoder.T`) |
-| `name` | folder under `data/preprocessed/`, default `n${limit}_s${seed}` |
+| `name` | folder under `data/preprocessed/`, default `n${limit}_s${seed}` (plus `_temporal` with `nan_options: temporal`) |
+| `nan_options` | how the missing values (NaN) are filled, here and in the training / test dataloader: `spatial` (default) or `temporal` |
 
 Reads `data/raw/train/`, writes into `data/preprocessed/<name>/`:
 
@@ -63,8 +64,18 @@ Reads `data/raw/train/`, writes into `data/preprocessed/<name>/`:
 | `cond_stats.json` | phase 2: min/max of mesodynamic and highresstatic on train |
 | `{train,val}_T10.npy`, `manifest.json` | phase 1: flattened images normalized to `[-1, 1]` |
 
-A cube is dropped when it has an entirely missing image in the frames the
-diffusion model reads (`preprocessing.check_frames` = `data.params.T`). A
+With `nan_options: spatial` (default) the missing pixels take the mean of their
+3x3 neighbours, and a cube is dropped when it has an entirely missing image in
+the frames the diffusion model reads (`preprocessing.check_frames` =
+`data.params.T`): on the real train cubes about a third of them. With
+`nan_options: temporal` nothing is dropped for that: a missing value takes the
+mean of the same pixel at the adjacent instants (t±1, else t±2, else the 3x3
+mean, else 0 after the normalization), never across the context / target
+boundary; the weather (mesodynamic) is filled the same way, cell by cell on the
+daily values, right after the 2x2 crop (and, as last resort, with the mean of the
+whole grid). The same rule is applied by the dataloader of the training and of
+the test splits (`src/dataset/nan_fill.py`); a dataset preprocessed with one
+option is refused by a config with the other. A
 folder that already holds a dataset is not overwritten unless `--overwrite` is
 passed: change `preprocessing.name` to build another one next to it (e.g. a
 light version for experiments and the full one).
@@ -75,10 +86,16 @@ light version for experiments and the full one).
 python src/scripts/run_autoencoder_train.py --project_name vae_v1
 ```
 
-Trains the AutoencoderKL that compresses the images into the latent the
-diffusion model works on (128×128 → 32×32 by default). The training resolution
-is `data.params.resize`: for faster experiments, `--set data.params.resize=64`
-(the `.npy` files stay at 128, batches are downsampled on the GPU).
+Trains the autoencoder that compresses the images into the latent the
+diffusion model works on (128×128 → 32×32 by default). `autoencoder.type` picks
+which: `vae` (default, the convolutional AutoencoderKL) or `mae` (Masked
+Autoencoder, a ViT: see below). The shape of the latent is the same two fields
+for both: `autoencoder.latent_channels` and `autoencoder.down_ratio`, the spatial
+compression, so the latent is `latent_channels × (resize / down_ratio)²`. For the
+VAE `down_ratio` must be `2 ** (len(block_out_channels) - 1)`, for the MAE it is
+the patch size. The training resolution is `data.params.resize`: for faster
+experiments, `--set data.params.resize=64` (the `.npy` files stay at 128,
+batches are downsampled on the GPU).
 
 Train and validation are the two `.npy` files of the preprocessed
 dataset (`paths.preprocessed_dir`): nothing is split here. At the end of the
@@ -108,10 +125,56 @@ registry/outputs/autoencoder/<YYYY-MM-DD_HH-MM-SS>/
 Training stops early after `autoencoder.early_stopping_patience` epochs without
 improving `val_<save_best_by>` by more than `early_stopping_min_delta` (0 = off).
 
-By default phase 2 loads `pretrained_path: latest`, the `best.pt` of the most
-recent completed run trained on the same dataset at the same resolution. To use
-a specific one: `--set diffusion.first_stage_config.pretrained_path=registry/outputs/autoencoder/<run>/checkpoints/best.pt`.
+Which autoencoder phase 2 loads (`diffusion.first_stage_config`; its `type` and
+params are derived from `autoencoder`, nothing to write there), in order of
+precedence:
+
+| `first_stage_config.` | meaning |
+| --- | --- |
+| `pretrained_path` = a `best.pt`, or the folder of a run | that run. It decides the type and the params (the latent the DiT works on), whatever `autoencoder` says |
+| `project_name` = `<name>` | the most recent completed run launched with `--project_name <name>`; it decides type and params too |
+| `pretrained_path: latest` (default) | the most recent completed run with the **same autoencoder as the `autoencoder` section** (type, architecture, latent), on the same dataset at the same resolution. A run that does not fit is skipped, and the error lists why |
+
 `registry/` is git-ignored except `registry/configurations/`.
+
+#### The Masked Autoencoder (`autoencoder.type: mae`)
+
+A ViT that cuts the image in `down_ratio × down_ratio` patches; a linear
+bottleneck brings each token to `latent_channels`, so the latent has the shape the
+DiT already expects. Its options are in `autoencoder.mae` (architecture, mask, lr).
+It is trained in **two runs**, because the two have different objectives:
+
+```bash
+# 1. pretrain: 75% of the patches hidden from the encoder, loss only on the hidden ones
+python src/scripts/run_autoencoder_train.py --project_name mae_pre --set     autoencoder.type=mae autoencoder.mae.stage=pretrain
+
+# 2. finetune: the mask goes from 0.75 to 0, the loss covers every patch
+python src/scripts/run_autoencoder_train.py --project_name mae_fine --set     autoencoder.type=mae autoencoder.mae.stage=finetune     autoencoder.mae.init_from=registry/outputs/autoencoder/<the pretrain run>     autoencoder.mae.lr=1e-4 autoencoder.mae.warmup_epochs=1
+```
+
+- The pretrain is the MAE objective proper. It is **not a usable first stage**: its
+  decoder only learned to fill holes, and with no mask it reconstructs badly.
+  `latest`, `project_name` and phase 2 skip or refuse it. Its `best.pt` is chosen by
+  `val_masked_loss`.
+- The finetune is what phase 2 loads, because the diffusion model uses the autoencoder
+  with no mask at all. It measures `scale_factor` / `shift_factor` like the VAE.
+- `init_from` loads the **weights only** (a checkpoint, or a run folder for its `best.pt`):
+  optimizer, schedule and epoch start from scratch, since the finetune changes loss, mask
+  and lr. That is what tells it apart from `resume_from`, which continues the same run.
+  The two MAEs must be the same (the run fails otherwise). Without `init_from` the
+  finetune starts from random weights: a ViT autoencoder with no pretraining, the control
+  to tell whether the pretraining pays off.
+- `val_psnr` / `val_ssim` are always measured with no mask, so they compare with the VAE.
+  The finetune is only worth it if they get close to it: a worse decoder caps the
+  quality of the diffusion whatever the DiT learns. If not: longer finetune, deeper
+  decoder (`decoder_depth`), more `latent_channels`.
+- Cost: 1024 tokens per image at `down_ratio` 4, and phase 2 encodes `B × T` frames per
+  step. If it is too slow, `down_ratio: 8` (4× fewer tokens, a 16×16 latent).
+- The latent has no KL term pulling it towards a unit Gaussian: look at the per-channel
+  statistics in `training_info.json` and consider
+  `diffusion.latent_normalization=shift_scale_per_channel`.
+- Code derived from [facebookresearch/mae](https://github.com/facebookresearch/mae)
+  (CC BY-NC 4.0: academic use, cite it).
 
 ### 3b. Condition Predictor (Mamba) — `src/scripts/run_condition_train.py`
 
@@ -200,9 +263,9 @@ previsione.
   normalizzazione. Se no, si ferma.
 - Per usarlo va quindi impostato `data.params.meso_agg: mean`, e il DiT va
   riaddestrato con quel meteo.
-- Il passo successivo è usarlo dentro la fase 2. L'esperimento chiave di
-  DF-Diff è condizionare il DiT una volta con il meteo osservato e una volta con
-  quello previsto.
+- Dentro la fase 2 si usa con `diffusion.weather` (vedi sotto): l'esperimento
+  chiave di DF-Diff è condizionare il DiT una volta con il meteo osservato e una
+  volta con quello previsto.
 
 ### 4. Fase 2 — diffusion: `src/scripts/run_diffusion_train.py`
 
@@ -290,6 +353,50 @@ folder too, with `mode: validate_only`):
 accelerate launch src/scripts/run_diffusion_train.py --project_name diffusion_v1 \
     --validate_only --resume_from_checkpoint registry/outputs/diffusion/<run>/checkpoints/best
 ```
+
+#### Weather of the predicted frames: observed or forecast by Mamba
+
+The DiT is conditioned on the weather of all its 30 frames (`meso_condition_image`). The weather of
+the 10 context frames is always the observed one; for the 20 frames to predict `diffusion.weather`
+chooses:
+
+```yaml
+diffusion:
+  weather:
+    source: ground_truth      # ground_truth | condition
+    condition_path: null      # best.pt of a condition run, or latest; null = condition.pretrained_path
+```
+
+- `ground_truth` (default): the weather observed in the cube, as the model has always done.
+- `condition`: the forecast of the frozen Condition Predictor (Mamba, step 3b), made from the observed
+  weather of the 10 context frames. The observed weather of the future is never read.
+
+It holds everywhere the DiT reads a batch: training, validation, ENS on the training cubes, the
+`test_eval` at the end, and `evaluate_ens.py` / `inference_visualization.py`, which read the choice
+from the config saved in the run. So a run trained with `condition` is evaluated with it, and the
+`config.yaml` and `training_info.json` (`weather`) say which Mamba it used. The inference scripts can
+override it on a finished run, e.g. a DiT trained on the observed weather evaluated on the forecast:
+
+```bash
+python src/scripts/evaluate_ens.py --model latest --split iid ood --weather-source condition
+python src/scripts/evaluate_ens.py --model latest --split iid --weather-source condition --weather-checkpoint registry/outputs/condition/<run>/checkpoints/best.pt
+python src/scripts/inference_visualization.py --type dit --model latest --split val iid --weather-source condition
+```
+
+`--weather-source` is `config` (default, what the run says), `ground_truth` or `condition`;
+`--weather-checkpoint` is a `best.pt` or `latest`.
+
+The predictor must fit what the DiT reads, and `load_condition_predictor` stops otherwise: same
+dataset (id), same frames (10 -> 20), `data.params.meso_agg` equal to the one it was trained with
+(`mean` by default, so set `data.params.meso_agg: mean`, and the DiT trained with `last` is not
+comparable), same cells and normalization, same `preprocessing.nan_options`. The predictor forecasts
+20 frames from 10: iid, ood and the validation set work as they are; extreme and seasonal only
+autoregressively (`test_eval.long_window: false`, `--autoregressive`), where every 10 + 20 block reads
+the observed weather of its context and gets a forecast for its 20 frames. With `long_window: true`
+those splits are skipped with an error that says why.
+
+`S_Mamba` runs only where `mamba_ssm` is installed (Linux with an NVIDIA GPU, e.g. WSL); `PatchMixer`
+runs anywhere. The predictor is 1 MB and runs in float32 next to the DiT, one forward per batch.
 
 #### Loss pixels, best-epoch criterion, ENS and test evaluation
 
@@ -403,7 +510,7 @@ registry/
 src/
   config.py                schema tipizzato + riga di comando. Punto di partenza
                            di tutto: qui si leggono e si cambiano i parametri
-  dataset/                 download, preprocessing, dataset del VAE
+  dataset/                 download, preprocessing, dataset dell'autoencoder
     dataset_info.py        dataset.json: split lists and dataset id, read by both phases
     meso_series.py         passo 3b: serie del meteo per cubo, normalizzazione, dataset
   model/                   architetture e funzioni delle due fasi
@@ -411,6 +518,7 @@ src/
     mamba/                 S-Mamba e PatchMixer (Condition Predictor), errori_corretti.txt
     diffusion_utils.py     fase 2: modelli, dataloader, training loop
     autoencoder_utils.py   fase 1: costruzione del VAE, checkpoint, metriche
+    mae/                   Masked Autoencoder: modello, wrapper con l'API dell'AutoencoderKL
     condition_utils.py     passo 3b: modello, checkpoint, load_condition_predictor per la fase 2
   training/
     runtime.py             Runtime: accelerator, dtype, logging, device, W&B tracker
@@ -418,7 +526,8 @@ src/
     run_outputs.py         the run folder under registry/outputs/ and its files
     tracking.py            live report on Weights & Biases (wandb section)
     sweep.py               hyperparameter search with Optuna over the run scripts
-    train_autoencoder.py   fase 1: dati, modello, loop
+    train_autoencoder.py   fase 1: dati, modello (VAE o MAE), loop
+    mae_training.py        fase 1, solo MAE: modello dal config, init_from, ottimizzatore, maschera
     train_condition.py     passo 3b: dati, modello, loop, valutazione con le baseline
   scripts/
     run_autoencoder_train.py   punto d'ingresso fase 1
@@ -429,11 +538,12 @@ src/
     run_sweep.py               entry point of a hyperparameter search
   utils/
     metrics.py             MAE, MSE, RMSE, RSE, CORR (passo 3b)
+    autoencoder_runs.py    i run dell'autoencoder su disco: quale carica la fase 2
 
 tests/                     test (python -m pytest), con cubi EarthNet sintetici
 
 other/                     legacy code and references, not maintained (old trainer,
-                           MAE first stage, old configs, old requirements)
+                           old configs, old requirements)
 ```
 
 Every run writes only under `registry/outputs/`: there is no `workdir/` any more.
@@ -570,7 +680,6 @@ preprocessing vero e verificano la catena del Condition Predictor:
 ## Note
 
 - `PYTHONPATH` deve contenere la root del progetto e `src/model` (per `sgm`).
-  `other` is only needed for the MAE first stage (`first_stage_config.type: mae`).
 - A phase-2 run starts a new training unless `--resume_from_checkpoint` is
   given (a checkpoint folder, or `latest` for the same `--project_name`).
 - `other/requirements-legacy.txt` è il vecchio elenco di dipendenze, tenuto solo come
