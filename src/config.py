@@ -1522,9 +1522,6 @@ def config_from_cli(argv: Optional[list[str]] = None,
     if not args.cfgdir and config_file is not None:
         args.cfgdir = [config_file] if isinstance(config_file, (str, Path)) else list(config_file)
         print(f"[config] nessun --cfgdir: uso il default del codice -> {args.cfgdir}")
-    if not args.project_name and project_name is not None:
-        args.project_name = project_name
-        print(f"[config] nessun --project_name: uso il default del codice -> {project_name}")
     if not args.set and overrides:
         args.set = list(overrides)
         print(f"[config] nessun --set: uso gli override del codice -> {args.set}")
@@ -1538,6 +1535,12 @@ def config_from_cli(argv: Optional[list[str]] = None,
     use_project_dir()
 
     cfg = config_from_args(args)
+    # Il ripiego del nome vale solo se mancano sia --project_name sia run.project_name
+    # del yaml: altrimenti il default del codice scavalcherebbe il nome scelto nel yaml.
+    if not cfg.run.project_name and project_name is not None:
+        cfg.run.project_name = project_name
+        print(f"[config] nessun --project_name ne' run.project_name nel yaml: "
+              f"uso il default del codice -> {project_name}")
     check_run_args(cfg)
     return cfg
 
