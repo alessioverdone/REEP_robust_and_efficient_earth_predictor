@@ -35,7 +35,7 @@ preprocessing:
   # how the NaN of highresdynamic and mesodynamic are filled, in the preprocessing, the training and the test:
   #   spatial  = mean of the 3x3 neighbours; a cube with an entirely missing image is dropped
   #   temporal = mean of the adjacent instants (t+-1, then t+-2, then spatial, then 0), no cube dropped;
-  #              the folder gets the suffix _temporal (see src/dataset/nan_fill.py)
+  #              the folder gets the suffix _nant (see src/dataset/nan_fill.py)
   nan_options: temporal
   drop_static_nan_frac: null
   range_sample: 256
@@ -96,8 +96,24 @@ diffusion:
   #                 from the observed weather of the 10 context frames. It needs
   #                 data.params.meso_agg = condition.meso_agg (mean), the same dataset and the same
   #                 frames and cells; extreme / seasonal run only with test_eval.long_window: false
+  # Ablations of the conditioning. They change the NETWORK (not only the data): the flags
+  # diffusion.network_config.params.use_weather / use_static / use_frame_embedding are derived from
+  # this source, no Condition Predictor is loaded, and the inference reads the same source from the
+  # config of the run (--weather-source can only exchange ground_truth and condition).
+  #   no_meteo:                 no weather; the DEM and the frame embedding (the sinusoidal positional
+  #                             encoding that ClimateEmbedder adds to the sigma embedding of the adaLN) stay
+  #   no_external_conditioning: no weather and no DEM; only the frame embedding stays
+  #   no_conditioning:          no weather, no DEM and no frame embedding: the adaLN sees only sigma.
+  #                             The positional encodings of the backbone (input_pos_encoder, temporal
+  #                             attention) stay in every mode
+  # With no weather and no DEM the CFG would be the identity: the guider becomes IdentityGuider
+  # (one pass instead of two). To run them all from one config:
+  #   for s in no_meteo no_external_conditioning no_conditioning; do
+  #     python src/scripts/run_diffusion_train.py --cfgdir configuration_small.yaml \
+  #         --project_name small_$s --set diffusion.weather.source=$s
+  #   done
   weather:
-    source: ground_truth      # ground_truth | condition
+    source: ground_truth      # ground_truth | condition | no_meteo | no_external_conditioning | no_conditioning
     condition_path: null      # best.pt of a condition run, or latest; null = condition.pretrained_path
   input_key: imgs
   img_log_step_inteval: 1000000

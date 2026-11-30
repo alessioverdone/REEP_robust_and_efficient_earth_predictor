@@ -356,7 +356,8 @@ def evaluate_split(spec: viz.SplitSpec, args, cfg, run_dir: Path, ckpt: Path, ae
 # ===========================================================================
 # 4. CLI
 # ===========================================================================
-def parse_args():
+def build_parser() -> argparse.ArgumentParser:
+    """Il parser degli argomenti: evaluate_ae_ens_emd.py lo riusa e ci aggiunge i suoi."""
     p = argparse.ArgumentParser(
         description="MAE, MSE, ENS (MAD, OLS, EMD, SSIM), SSIM grezza e N-MAE delle "
                     "ricostruzioni di un autoencoder gia' addestrato, su uno o piu' split.",
@@ -410,11 +411,22 @@ def parse_args():
                    help="cartella che contiene <split>_test_split/{context,target} "
                         "(default: la cartella che contiene paths.raw_dir, cioe' data/raw)")
     p.add_argument("--log-level", default="INFO")
-    return p.parse_args()
+    return p
 
 
-def main() -> None:
-    args = parse_args()
+def parse_args():
+    return build_parser().parse_args()
+
+
+def main(parser: argparse.ArgumentParser = None, evaluate_fn=None, comparison_fn=None) -> None:
+    """
+    Il giro completo: argomenti, run, checkpoint, VAE, poi uno split alla volta.
+    evaluate_ae_ens_emd.py lo riusa cambiando il parser (parser), la valutazione di uno
+    split (evaluate_fn, stessa firma di evaluate_split) e la tabella finale (comparison_fn).
+    """
+    args = (parser or build_parser()).parse_args()
+    evaluate_fn = evaluate_fn or evaluate_split
+    comparison_fn = comparison_fn or print_comparison
     logging.basicConfig(format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
                         datefmt="%m/%d/%Y %H:%M:%S",
                         level=getattr(logging, args.log_level.upper(), logging.INFO))
@@ -467,7 +479,7 @@ def main() -> None:
     failed: List[Tuple[str, str]] = []
     for spec in args.split:
         try:
-            payloads.append(evaluate_split(spec, args, cfg, run_dir, ckpt, ae_info, vae, device))
+            payloads.append(evaluate_fn(spec, args, cfg, run_dir, ckpt, ae_info, vae, device))
         except SystemExit as err:
             failed.append((spec.name, str(err)))
             log.error(f"[{spec.name}] saltato -- {err}")
@@ -476,7 +488,7 @@ def main() -> None:
             log.exception(f"[{spec.name}] saltato")
 
     if len(payloads) > 1:
-        print_comparison(payloads)
+        comparison_fn(payloads)
     if failed:
         print(f"{len(failed)} split NON valutati:")
         for name, reason in failed:

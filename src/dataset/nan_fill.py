@@ -28,6 +28,18 @@ segments, the context [0, boundary) and the target [boundary, T): an instant nev
 uses an instant of the other segment, so that the target never leaks into the
 context (instant 9 of 10 context frames sees 8 but not 10, instant 10 sees 11 but
 not 9).
+
+preprocessing.not_valid_options does the same for the NOT VALID pixels, those with a
+cloud probability above ens.cloud_prob_threshold (the ENS rule, src/utils/ens_metrics.py):
+
+    None        (default) the cloudy pixels stay as they are in the images
+    "spatial"   they are treated as missing and filled like nan_options="spatial"
+    "temporal"  they are treated as missing and filled like nan_options="temporal"
+
+It is independent of nan_options (fill_not_valid). The not valid pixels are filled first,
+from valid neighbours only, then nan_options fills what was really missing. A not valid
+pixel nobody can fill (a whole image of clouds, with no valid instant around it) keeps
+its original value: no cube is dropped and nothing goes to 0 because of the clouds.
 """
 
 from __future__ import annotations
@@ -52,8 +64,32 @@ def check_nan_options(nan_options: str) -> str:
 
 
 def nan_suffix(nan_options: str) -> str:
-    """Suffix of the preprocessed folder: nothing for the default, "_<option>" otherwise."""
-    return "" if nan_options == SPATIAL else f"_{nan_options}"
+    """Suffix of the preprocessed folder: nothing for the default (spatial), "_nant" for temporal."""
+    return "" if nan_options == SPATIAL else "_nant"
+
+
+# None = the not valid (cloudy) pixels are left as they are
+NOT_VALID_OPTIONS = (None, SPATIAL, TEMPORAL)
+
+
+def check_not_valid_options(not_valid_options: Optional[str]) -> Optional[str]:
+    """
+    preprocessing.not_valid_options as None or one of SPATIAL / TEMPORAL. The yaml `null`
+    is None; the strings "None" / "null" / "" (a hand-written `None`, a --set override)
+    are read as None too.
+    """
+    if isinstance(not_valid_options, str) and not_valid_options.strip().lower() in ("", "none", "null"):
+        return None
+    if not_valid_options not in NOT_VALID_OPTIONS:
+        raise ValueError(f"not_valid_options={not_valid_options!r} not allowed, "
+                         f"values: {NOT_VALID_OPTIONS}")
+    return not_valid_options
+
+
+def not_valid_suffix(not_valid_options: Optional[str]) -> str:
+    """Suffix of the preprocessed folder: nothing for None, "_nvs" (spatial) or "_nvt" (temporal)."""
+    option = check_not_valid_options(not_valid_options)
+    return "" if option is None else {SPATIAL: "_nvs", TEMPORAL: "_nvt"}[option]
 
 
 # ---------------------------------------------------------------------------
@@ -187,6 +223,41 @@ def fill_highres(x: np.ndarray, n_context: int, nan_options: str = SPATIAL) -> D
     if nan_options == TEMPORAL:
         stats.update(fill_temporal(x, n_context, axis=0))
     stats["unfixable"] = fill_spatial(x)
+    return stats
+
+
+def fill_not_valid(x: np.ndarray, valid: np.ndarray, n_context: Optional[int],
+                   not_valid_options: Optional[str]) -> Dict[str, int]:
+    """
+    Fills in place the not valid pixels of the images x (T, B, H, W) float32 as if they
+    were missing, with `not_valid_options` (module docstring); valid is (T, H, W) bool,
+    False = not valid, the same pixels in every band. The values that are not finite in
+    x are NOT touched: they stay missing, for fill_highres / fill_spatial to fill after
+    this (the valid neighbours are then the ones this pass has repaired).
+
+    A not valid pixel that nothing can fill (see the module docstring) gets its original
+    value back. Returns {"not_valid": values treated as missing, "not_valid_left": those
+    that kept their value}; {} when the option is None.
+    """
+    option = check_not_valid_options(not_valid_options)
+    if option is None:
+        return {}
+    if valid.shape != (x.shape[0],) + tuple(x.shape[2:]):
+        raise ValueError(f"valid mask {valid.shape} does not match the images {x.shape}: "
+                         f"(T, H, W) expected")
+    bad = ~valid[:, None, :, :] & np.isfinite(x)              # (T, B, H, W)
+    stats = {"not_valid": int(bad.sum()), "not_valid_left": 0}
+    if not stats["not_valid"]:
+        return stats
+
+    missing = ~np.isfinite(x)
+    original = x.copy()
+    x[bad] = np.nan
+    fill_highres(x, n_context, option)
+    x[missing] = np.nan                                        # the real NaN: not ours to fill
+    left = bad & ~np.isfinite(x)
+    x[left] = original[left]
+    stats["not_valid_left"] = int(left.sum())
     return stats
 
 

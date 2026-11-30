@@ -25,15 +25,29 @@ class S2FlatDataset(Dataset):
     verso i worker.
 
     Con indices si usa solo un sottoinsieme di righe.
+
+    Con mask_path (src/dataset/valid_mask.py) ogni item porta anche "valid", (1, H, W)
+    float, 1 = pixel senza nuvole: e' allineato riga per riga alle immagini ed e' quello
+    che serve alla loss dell'autoencoder con autoencoder.loss_pixels=valid.
     """
 
-    def __init__(self, npy_path, indices=None):
+    def __init__(self, npy_path, indices=None, mask_path=None):
         self.npy_path = str(npy_path)
+        self.mask_path = None if mask_path is None else str(mask_path)
         self._x = None
+        self._m = None
         # La shape si legge dall'header, senza toccare i dati.
         shape = np.load(self.npy_path, mmap_mode="r").shape
         self.n_channels = int(shape[1])
         self.image_size = tuple(int(v) for v in shape[2:])
+
+        if self.mask_path is not None:
+            mask_shape = np.load(self.mask_path, mmap_mode="r").shape
+            if mask_shape != (shape[0], 1, *shape[2:]):
+                raise ValueError(
+                    f"la maschera {self.mask_path} ha shape {mask_shape}, per le immagini "
+                    f"{self.npy_path} {tuple(shape)} serve {(shape[0], 1, *shape[2:])}"
+                )
 
         if indices is None:
             self.indices = None
@@ -52,6 +66,11 @@ class S2FlatDataset(Dataset):
             self._x = np.load(self.npy_path, mmap_mode="r")
         return self._x
 
+    def _mask_array(self):
+        if self._m is None:
+            self._m = np.load(self.mask_path, mmap_mode="r")
+        return self._m
+
     def __len__(self):
         return self._len
 
@@ -61,7 +80,10 @@ class S2FlatDataset(Dataset):
         # copia esplicita: le righe del memmap sono read-only e torch.from_numpy
         # su un array non scrivibile e' undefined behavior.
         row = np.array(self._array()[idx])
-        return {"tif": torch.from_numpy(row).float()}
+        item = {"tif": torch.from_numpy(row).float()}
+        if self.mask_path is not None:
+            item["valid"] = torch.from_numpy(np.array(self._mask_array()[idx])).float()
+        return item
 
 
 def rows_by_location(manifest_path,
@@ -155,10 +177,15 @@ def make_dataloaders(train_npy,
                      num_workers=4,
                      prefetch_factor=2,
                      persistent_workers=True,
-                     pin_memory=True):
+                     pin_memory=True,
+                     train_mask_npy=None,
+                     val_mask_npy=None):
     """
     Costruisce i DataLoader sui due file scritti dal preprocessing, uno per
     split: the split is decided there (dataset.json), nothing is split here.
+
+    train_mask_npy / val_mask_npy: the cloud-free masks of the two files
+    (valid_mask.ensure_valid_mask), None = the batches carry only "tif".
 
     Returns (loaders, composition): loaders is {"train", "val"}, composition
     holds images, cubes and locations of each split, plus the file each split
@@ -171,8 +198,8 @@ def make_dataloaders(train_npy,
                 f"with the same configuration (without --stats-only: phase 1 needs the .npy files)."
             )
 
-    train_ds = S2FlatDataset(train_npy)
-    val_ds = S2FlatDataset(val_npy)
+    train_ds = S2FlatDataset(train_npy, mask_path=train_mask_npy)
+    val_ds = S2FlatDataset(val_npy, mask_path=val_mask_npy)
     composition = {
         "train": file_composition(train_npy,
                                   train_ds,

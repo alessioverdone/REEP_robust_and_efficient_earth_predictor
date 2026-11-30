@@ -35,8 +35,22 @@ preprocessing:
   # how the NaN of highresdynamic and mesodynamic are filled, in the preprocessing, the training and the test:
   #   spatial  = mean of the 3x3 neighbours; a cube with an entirely missing image is dropped
   #   temporal = mean of the adjacent instants (t+-1, then t+-2, then spatial, then 0), no cube dropped;
-  #              the folder gets the suffix _temporal (see src/dataset/nan_fill.py)
+  #              the folder gets the suffix _nant (see src/dataset/nan_fill.py)
   nan_options: spatial
+  # what is done with the NOT VALID pixels of highresdynamic (cloud probability above ens.cloud_prob_threshold,
+  # same rule as the ENS), in the preprocessing, the training and the test. Same options as the NaN, applied to the
+  # cloudy pixels as if they were missing, BEFORE the NaN, from valid neighbours only:
+  #   null     = they stay in the images (the historical behaviour)
+  #   spatial  = mean of the valid pixels in the 3x3 neighbourhood
+  #   temporal = mean of the same pixel at the adjacent instants (t+-1, then t+-2, then 3x3), never across context / target
+  # A cloudy pixel nobody can fill keeps its value, no cube is dropped. The folder gets the suffix _nvs / _nvt;
+  # statistics and kept instants do not change (stats_pixels=valid keeps the clouds out of the quantiles)
+  not_valid_options: null
+  # pixels the normalization statistics (q05 / q95 of every band -> lo / hi, stats.json) are computed on:
+  #   all   = every finite pixel, clouds included
+  #   valid = only the cloud-free ones (ens.cloud_prob_threshold / ens.cloud_prob_scale, same rule as the ENS);
+  #           the folder gets the suffix _valid
+  stats_pixels: all
   drop_static_nan_frac: null
   range_sample: 256
   workers: 8
@@ -55,6 +69,11 @@ autoencoder:
   norm_num_groups: 32
   latent_channels: 4          # shape of the latent, vae and mae: latent_channels x (resize / down_ratio)^2
   down_ratio: 4               # spatial compression. vae: 2 ** (len(block_out_channels) - 1); mae: the patch_size
+  # pixels of the reconstruction loss (vae and mae, and the validation `loss` that picks best.pt):
+  #   all   = every pixel, clouds included
+  #   valid = only the cloud-free ones (ens.cloud_prob_threshold / ens.cloud_prob_scale, same rule as the ENS).
+  #           The first run builds the mask next to the .npy files (src/dataset/valid_mask.py)
+  loss_pixels: all
   # type: vae = AutoencoderKL (the block_out_channels... above). mae = Masked Autoencoder (ViT), trained
   # in TWO runs of run_autoencoder_train.py (see AutoencoderMAECfg in src/config.py):
   #   1. --set autoencoder.type=mae autoencoder.mae.stage=pretrain
@@ -156,8 +175,24 @@ diffusion:
   #                 from the observed weather of the 10 context frames. It needs
   #                 data.params.meso_agg = condition.meso_agg (mean), the same dataset and the same
   #                 frames and cells; extreme / seasonal run only with test_eval.long_window: false
+  # Ablations of the conditioning. They change the NETWORK (not only the data): the flags
+  # diffusion.network_config.params.use_weather / use_static / use_frame_embedding are derived from
+  # this source, no Condition Predictor is loaded, and the inference reads the same source from the
+  # config of the run (--weather-source can only exchange ground_truth and condition).
+  #   no_meteo:                 no weather; the DEM and the frame embedding (the sinusoidal positional
+  #                             encoding that ClimateEmbedder adds to the sigma embedding of the adaLN) stay
+  #   no_external_conditioning: no weather and no DEM; only the frame embedding stays
+  #   no_conditioning:          no weather, no DEM and no frame embedding: the adaLN sees only sigma.
+  #                             The positional encodings of the backbone (input_pos_encoder, temporal
+  #                             attention) stay in every mode
+  # With no weather and no DEM the CFG would be the identity: the guider becomes IdentityGuider
+  # (one pass instead of two). To run them all from one config:
+  #   for s in no_meteo no_external_conditioning no_conditioning; do
+  #     python src/scripts/run_diffusion_train.py --cfgdir configuration_small.yaml \
+  #         --project_name small_$s --set diffusion.weather.source=$s
+  #   done
   weather:
-    source: ground_truth      # ground_truth | condition
+    source: ground_truth      # ground_truth | condition | no_meteo | no_external_conditioning | no_conditioning
     condition_path: null      # best.pt of a condition run, or latest; null = condition.pretrained_path
   input_key: imgs
   img_log_step_inteval: 1000000

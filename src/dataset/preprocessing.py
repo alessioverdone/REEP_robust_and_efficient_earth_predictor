@@ -19,6 +19,14 @@ riflettanza [0, 1]:
 Il clamp fa si' che la scala non si stringa mai sotto [0, 1]: i quantili
 possono solo allargarla, quando una banda ha code oltre quel range.
 
+preprocessing.stats_pixels sceglie su quali pixel si calcolano i quantili: "all" (default)
+tutti i pixel finiti, nuvole comprese; "valid" solo quelli senza nuvole, con la regola
+dell'ENS (probabilita' di nuvola sotto ens.cloud_prob_threshold, dal canale 4 dei cubi a 7
+canali). Le nuvole sono chiare: senza di loro q95 scende e hi puo' tornare a 1. Cambiano le
+statistiche, quindi la cartella di output prende il suffisso _valid. Solo le statistiche
+cambiano: gli istanti tenuti, il riempimento dei NaN e i pixel scritti nei .npy sono gli
+stessi (le nuvole restano nelle immagini: si escludono dai quantili, non dai dati).
+
 preprocessing.nan_options sceglie come si riempiono i valori mancanti (stessa
 logica nel dataloader di training e di test, vedi src/dataset/nan_fill.py):
 "spatial" (default) e' quello descritto qui sotto; con "temporal" nessun cubo e'
@@ -27,7 +35,7 @@ un valore mancante prende la media dello stesso valore agli istanti adiacenti
 (t+-1, poi t+-2, mai attraverso il confine contesto / target, poi la media
 spaziale, poi 0 dopo la normalizzazione). Resta scartato il cubo con mesodynamic
 illeggibile; il keep_map degli istanti e' invariato. La cartella di output prende
-il suffisso _temporal.
+il suffisso _nant.
 
 Selezione dei cubi (nan_options = spatial). Un minicubo viene scartato *per intero* se contiene almeno
 una immagine interamente mancante, cioe' una slice 2D (banda, istante) senza
@@ -122,9 +130,11 @@ from numpy.lib.format import open_memmap
 from omegaconf import OmegaConf
 
 from src.dataset.dataloader_s2_dif import ensure_condition_stats
-from src.dataset.nan_fill import SPATIAL, TEMPORAL, fill_highres
+from src.dataset.nan_fill import (SPATIAL, TEMPORAL, check_not_valid_options, fill_highres,
+                                  fill_not_valid)
 from src.config import load_config, resolve_config_path, save_config, use_project_dir
 from src.dataset.dataset_info import compute_dataset_id, dataset_info_path, write_dataset_info
+from src.utils.ens_metrics import valid_mask
 
 
 logger = logging.getLogger(__name__)
@@ -482,7 +492,7 @@ def scan_ranges(
 def hist_chunk(
     task: Tuple[
         List[str], List[int], int, bool, np.ndarray, np.ndarray, float, bool,
-        Optional[float], int,
+        Optional[float], int, str, Optional[Tuple[float, float]],
     ]
 ) -> Dict:
     """
@@ -498,9 +508,13 @@ def hist_chunk(
     The checks cover the first max(times, check_frames) frames: the .npy files
     use only the first max(times), but the diffusion model reads check_frames
     frames of every cube, and an empty image there would reach it unchecked.
+
+    stats_cloud = (threshold, scale) restricts the histograms to the cloud-free pixels
+    (preprocessing.stats_pixels=valid, rule of ens_metrics.valid_mask); None = every pixel.
+    The pixels left out are counted in n_cloud_excluded, per band.
     """
     (paths, times, n_bands, accumulate, edge_lo, edge_hi, drop_thr,
-     drop_cube_on_empty, static_nan_thr, check_frames, nan_options) = task
+     drop_cube_on_empty, static_nan_thr, check_frames, nan_options, stats_cloud) = task
     t_max = max(max(times), check_frames)
 
     hists = {t: np.zeros((n_bands, HIST_BINS), dtype=np.int64) for t in times}
@@ -508,6 +522,7 @@ def hist_chunk(
     n_above = {t: np.zeros(n_bands, dtype=np.int64) for t in times}
     n_valid = {t: np.zeros(n_bands, dtype=np.int64) for t in times}
     n_nonfinite = {t: np.zeros(n_bands, dtype=np.int64) for t in times}
+    n_cloud_excluded = {t: np.zeros(n_bands, dtype=np.int64) for t in times}
 
     ok: List[str] = []
     skipped: List[Tuple[str, str]] = []
@@ -658,14 +673,25 @@ def hist_chunk(
         if not accumulate or keep.size == 0:
             continue
 
+        # (t_max, H, W) bool, True = cloud-free pixel; only with stats_pixels=valid
+        cube_valid = (None if stats_cloud is None
+                      else valid_mask(hd[:, :, :, :t_max], *stats_cloud))
+
         for t in times:
             sel = keep[keep < t]
             if sel.size == 0:
                 continue
             xt = x[:, :, :, sel]
+            # the same pixels for every band: (H, W, k) like one band of xt
+            px_ok = (None if cube_valid is None
+                     else np.transpose(cube_valid[sel], (1, 2, 0)))
 
             for b in range(n_bands):
-                v = xt[:, :, b, :].ravel()
+                if px_ok is None:
+                    v = xt[:, :, b, :].ravel()
+                else:
+                    v = xt[:, :, b, :][px_ok]
+                    n_cloud_excluded[t][b] += int(px_ok.size - np.count_nonzero(px_ok))
 
                 n_fin = int(np.count_nonzero(np.isfinite(v)))
                 n_nonfinite[t][b] += v.size - n_fin
@@ -687,6 +713,7 @@ def hist_chunk(
         "n_above": n_above,
         "n_valid": n_valid,
         "n_nonfinite": n_nonfinite,
+        "n_cloud_excluded": n_cloud_excluded,
         "ok": ok,
         "skipped": skipped,
         "keep_map": keep_map,
@@ -821,10 +848,14 @@ def init_writer(
     nan_options: str = SPATIAL,
     n_context: int = 0,
     n_read: int = 0,
+    not_valid_options: Optional[str] = None,
+    cloud: Optional[Tuple[float, float]] = None,
 ) -> None:
     """Inizializzatore del pool: apre il memmap una volta per worker."""
     _W["out"] = np.load(out_path, mmap_mode="r+")
     _W["nan_options"] = nan_options
+    _W["not_valid_options"] = check_not_valid_options(not_valid_options)
+    _W["cloud"] = cloud                 # (cloud_prob_threshold, cloud_prob_scale)
     _W["n_context"] = n_context
     _W["n_read"] = n_read
     _W["T"] = n_time
@@ -852,6 +883,9 @@ def write_chunk(
     n_written = 0
     fill: Dict[str, int] = {}
     temporal = _W["nan_options"] == TEMPORAL
+    not_valid = _W["not_valid_options"]
+    # a temporal fill (of the NaN or of the not valid pixels) looks at the adjacent frames
+    window = temporal or not_valid == TEMPORAL
 
     r = row0
     for p, frames in items:
@@ -860,19 +894,32 @@ def write_chunk(
 
         hd = read_cube(Path(p))
 
-        if temporal:
+        if window:
             # The neighbours of a frame are the adjacent frames of the cube, kept or
             # not: the same window the DiT dataloader fills (n_read = check_frames
             # frames, context [0, n_context)), then only the kept frames are written.
             n_read = min(max(_W["n_read"], max(frames) + 1), hd.shape[3])
             x = hd[:, :, :n_bands, :n_read].astype(np.float32)        # (H, W, B, n_read)
             x = np.ascontiguousarray(np.transpose(x, (3, 2, 0, 1)))   # (n_read, B, H, W)
-            stats = fill_highres(x, _W["n_context"], TEMPORAL)
-            x = np.ascontiguousarray(x[frames])                       # (k, B, H, W)
+            stats = {}
+            if not_valid is not None:
+                # the cloudy pixels first, then the NaN (nan_fill.fill_not_valid)
+                valid = valid_mask(hd[:, :, :, :n_read], *_W["cloud"])    # (n_read, H, W)
+                stats.update(fill_not_valid(x, valid, _W["n_context"], not_valid))
+            if temporal:
+                stats.update(fill_highres(x, _W["n_context"], TEMPORAL))
+                x = np.ascontiguousarray(x[frames])                   # (k, B, H, W)
+            else:
+                x = np.ascontiguousarray(x[frames])                   # (k, B, H, W)
+                stats.update(fill_spatial(x))
         else:
             x = hd[:, :, :n_bands, frames].astype(np.float32)  # (H, W, B, k)
             x = np.ascontiguousarray(np.transpose(x, (3, 2, 0, 1)))  # (k, B, H, W)
-            stats = fill_spatial(x)
+            stats = {}
+            if not_valid is not None:                          # spatial: no neighbour frame needed
+                valid = valid_mask(hd[:, :, :, frames], *_W["cloud"])     # (k, H, W)
+                stats.update(fill_not_valid(x, valid, None, not_valid))
+            stats.update(fill_spatial(x))
 
         for key, v in stats.items():
             fill[key] = fill.get(key, 0) + v
@@ -911,6 +958,7 @@ def compute_stats(
     static_nan_thr: Optional[float] = None,
     check_frames: int = 0,
     nan_options: str = SPATIAL,
+    stats_cloud: Optional[Tuple[float, float]] = None,
 ) -> Tuple[
     Dict, List[Path], List[Path], List[Tuple[str, str]],
     Dict[str, List[int]], Dict[str, int], Dict[str, int], Dict,
@@ -920,15 +968,21 @@ def compute_stats(
     da tenere su tutti i file, e quantili sui soli file di train (calcolati sui
     soli istanti tenuti). Raccoglie anche la diagnostica per variabile su tutti
     i cubi, indipendente dall'ordine in cui scattano i criteri di scarto.
+
+    stats_cloud = (soglia, fondo scala) della probabilita' di nuvola: i quantili si
+    calcolano sui soli pixel senza nuvole (preprocessing.stats_pixels=valid). None =
+    tutti i pixel. Solo con stats_cloud le statistiche ricevono i campi "stats_pixels",
+    "cloud_prob_threshold" e "n_cloud_excluded_px" (senza, restano quelle di sempre:
+    l'id del dataset e il resto non cambiano).
     """
     tasks = [
         (c, times, n_bands, True, edge_lo, edge_hi, drop_thr, drop_cube_on_empty,
-         static_nan_thr, check_frames, nan_options)
+         static_nan_thr, check_frames, nan_options, stats_cloud)
         for c in chunked([str(f) for f in files], chunk)
     ]
     tasks += [
         (c, times, n_bands, False, edge_lo, edge_hi, drop_thr, drop_cube_on_empty,
-         static_nan_thr, check_frames, nan_options)
+         static_nan_thr, check_frames, nan_options, stats_cloud)
         for c in chunked([str(f) for f in val_files], chunk)
     ]
 
@@ -937,6 +991,7 @@ def compute_stats(
     n_above = {t: np.zeros(n_bands, dtype=np.int64) for t in times}
     n_valid = {t: np.zeros(n_bands, dtype=np.int64) for t in times}
     n_nonfinite = {t: np.zeros(n_bands, dtype=np.int64) for t in times}
+    n_cloud_excluded = {t: np.zeros(n_bands, dtype=np.int64) for t in times}
 
     ok: List[str] = []
     skipped: List[Tuple[str, str]] = []
@@ -956,6 +1011,7 @@ def compute_stats(
                 n_above[t] += res["n_above"][t]
                 n_valid[t] += res["n_valid"][t]
                 n_nonfinite[t] += res["n_nonfinite"][t]
+                n_cloud_excluded[t] += res["n_cloud_excluded"][t]
             ok.extend(res["ok"])
             skipped.extend(res["skipped"])
             keep_map.update(res["keep_map"])
@@ -1045,6 +1101,15 @@ def compute_stats(
             "hist_edge_lo": [float(v) for v in edge_lo],
             "hist_edge_hi": [float(v) for v in edge_hi],
         }
+        if stats_cloud is not None:
+            stats[t].update({
+                "stats_pixels": "valid",
+                "cloud_prob_threshold": float(stats_cloud[0]),
+                "cloud_prob_scale": float(stats_cloud[1]),
+                # cloudy pixels left out of the quantiles, per band (the cloud mask is the
+                # same for every band: the four numbers are equal)
+                "n_cloud_excluded_px": [int(v) for v in n_cloud_excluded[t]],
+            })
 
     return stats, train_ok, val_ok, skipped, keep_map, drops, cube_drops, cube_diag
 
@@ -1064,7 +1129,12 @@ def write_split(
     nan_options: str = SPATIAL,
     n_context: int = 0,
     n_read: int = 0,
+    not_valid_options: Optional[str] = None,
+    cloud: Optional[Tuple[float, float]] = None,
 ) -> Dict:
+    not_valid_options = check_not_valid_options(not_valid_options)
+    if not_valid_options is not None and cloud is None:
+        raise ValueError("not_valid_options needs cloud = (cloud_prob_threshold, cloud_prob_scale)")
     # Gli istanti tenuti sono quelli selezionati nel primo passaggio, ristretti
     # alla finestra [0, n_time). Il numero di righe per cubo e' variabile.
     items: List[Tuple[str, List[int]]] = []
@@ -1104,7 +1174,7 @@ def write_split(
         processes=workers,
         initializer=init_writer,
         initargs=(str(out_path), n_time, n_bands, lo, hi, dtype,
-                  nan_options, n_context, n_read),
+                  nan_options, n_context, n_read, not_valid_options, cloud),
     ) as pool:
         for i, (w, c, f) in enumerate(pool.imap_unordered(write_chunk, tasks), start=1):
             total_written += w
@@ -1116,6 +1186,14 @@ def write_split(
     denom = max(total_written * n_bands * 128 * 128, 1)
     frac_clipped = total_clipped / denom
     logger.info(f"[{name}] righe scritte: {total_written} | saturati: {frac_clipped:.2%}")
+    if not_valid_options is not None:
+        n_nv = fill.get("not_valid", 0)
+        logger.info(
+            f"[{name}] pixel non validi (nuvole, probabilita' >= {cloud[0]:g}) riempiti con "
+            f"not_valid_options={not_valid_options}: {n_nv} valori trattati come mancanti "
+            f"| rimasti com'erano (nessun vicino valido): {fill.get('not_valid_left', 0)} "
+            f"({fill.get('not_valid_left', 0) / max(n_nv, 1):.2%})"
+        )
     if nan_options == TEMPORAL:
         logger.info(
             f"[{name}] riempimento temporale: {fill.get('missing', 0)} valori mancanti | "
@@ -1151,6 +1229,8 @@ def write_split(
         "frac_clipped": float(frac_clipped),
         "nan_options": nan_options,
         ("temporal_fill" if nan_options == TEMPORAL else "spatial_fill"): fill,
+        # only with the option on: a default dataset keeps the manifest it always had
+        **({} if not_valid_options is None else {"not_valid_options": not_valid_options}),
         "cubes": [{"path": p, "frames": fr} for p, fr in items],
     }
 
@@ -1175,7 +1255,7 @@ def check_cubes(files: Sequence[Path],
     dummy = np.zeros(n_bands)
     tasks = [
         (c, times, n_bands, False, dummy, dummy, drop_thr, drop_cube_on_empty,
-         static_nan_thr, check_frames, nan_options)
+         static_nan_thr, check_frames, nan_options, None)
         for c in chunked([str(f) for f in files], chunk)
     ]
     ok: set = set()
@@ -1390,6 +1470,27 @@ def main() -> None:
     )
     logger.info(f"Workers      : {pre.workers}")
 
+    # preprocessing.not_valid_options: what the cloudy pixels become (None = they stay)
+    not_valid_options = check_not_valid_options(pre.not_valid_options)
+    not_valid_cloud = ((cfg.ens.cloud_prob_threshold, cfg.ens.cloud_prob_scale)
+                       if not_valid_options is not None else None)
+    logger.info(
+        f"Pixel non validi: not_valid_options={not_valid_options} "
+        + (f"(nuvole: probabilita' >= {not_valid_cloud[0]:g}, fondo scala {not_valid_cloud[1]:g}, "
+           f"riempite come i NaN con '{not_valid_options}')" if not_valid_cloud
+           else "(le nuvole restano nelle immagini)")
+    )
+
+    # preprocessing.stats_pixels: which pixels the quantiles of the normalization see
+    stats_cloud = ((cfg.ens.cloud_prob_threshold, cfg.ens.cloud_prob_scale)
+                   if pre.stats_pixels == "valid" else None)
+    logger.info(
+        "Statistiche  : stats_pixels=" + pre.stats_pixels + " "
+        + (f"(quantili sui soli pixel senza nuvole: probabilita' di nuvola < "
+           f"{stats_cloud[0]:g}, fondo scala {stats_cloud[1]:g})" if stats_cloud
+           else "(quantili su tutti i pixel finiti, nuvole comprese)")
+    )
+
     # --- pass 0 + 1: range e quantili ---------------------------------------
     logger.info(f"[1/4] Range per banda su {min(pre.range_sample, len(train_files))} "
                 f"cubi campionati...")
@@ -1409,6 +1510,7 @@ def main() -> None:
         static_nan_thr=pre.drop_static_nan_frac,
         check_frames=pre.check_frames,
         nan_options=nan_options,
+        stats_cloud=stats_cloud,
     )
     held = {str(f) for f in held_ok}
     val_ok = [f for f in val_files if str(f) in held]
@@ -1437,10 +1539,15 @@ def main() -> None:
         s = stats[t]
         logger.info(f"  T={t}")
         for b in range(pre.n_bands):
+            cloud_note = ""
+            if stats_cloud:
+                # pixels of the band left out for the cloud, over all the pixels seen
+                seen = s["n_cloud_excluded_px"][b] + s["n_valid_px"][b] + s["n_nonfinite_px"][b]
+                cloud_note = f" (nuvole escluse={s['n_cloud_excluded_px'][b] / max(seen, 1):.2%})"
             logger.info(
                 f"    banda {b}: q05={s['q05'][b]:.5f} q95={s['q95'][b]:.5f}"
                 f"  ->  lo={s['lo'][b]:.5f} hi={s['hi'][b]:.5f}"
-                f"  (NaN={s['frac_nonfinite'][b]:.2%})"
+                f"  (NaN={s['frac_nonfinite'][b]:.2%})" + cloud_note
             )
 
     stats_path = out_dir / "stats.json"
@@ -1455,12 +1562,27 @@ def main() -> None:
         "hist_bins": HIST_BINS,
         "normalization": (
             "lo = min(0, q05); hi = max(1, q95); "
-            "x_norm = 2*(x - lo)/(hi - lo) - 1, clip [-1,1]"
+            "x_norm = 2*(x - lo)/(hi - lo) - 1, clip [-1,1]; "
+            + (f"q05 / q95 of the cloud-free pixels only (cloud probability < "
+               f"{stats_cloud[0]:g}, scale {stats_cloud[1]:g})" if stats_cloud
+               else "q05 / q95 of every finite pixel, clouds included")
         ),
+        "stats_pixels": pre.stats_pixels,
         "drop_threshold": pre.drop_threshold,
         "drop_cube_on_empty_frame": drop_cube_on_empty,
         "drop_static_nan_frac": pre.drop_static_nan_frac,
         "nan_options": nan_options,
+        # only with the option on: the stats of a default dataset keep their keys
+        **({} if not_valid_cloud is None else {
+            "not_valid_options": not_valid_options,
+            "not_valid_policy": (
+                f"pixels with cloud probability >= {not_valid_cloud[0]:g} (scale "
+                f"{not_valid_cloud[1]:g}) are treated as missing and filled with "
+                f"'{not_valid_options}' BEFORE the NaN, from valid neighbours only; the ones "
+                f"nobody can fill keep their value. Statistics and kept instants unchanged."),
+            "not_valid_cloud_prob_threshold": float(not_valid_cloud[0]),
+            "not_valid_cloud_prob_scale": float(not_valid_cloud[1]),
+        }),
         "n_context": pre.n_context,
         "missing_policy": (
             "nan_options=temporal: nessun cubo e' scartato per immagini interamente "
@@ -1554,6 +1676,8 @@ def main() -> None:
                     nan_options=nan_options,
                     n_context=pre.n_context,
                     n_read=pre.check_frames,
+                    not_valid_options=not_valid_options,
+                    cloud=not_valid_cloud,
                 )
         manifest_path = out_dir / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2))
@@ -1569,6 +1693,13 @@ def main() -> None:
         "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "raw_dir": str(raw_dir),
         "preprocessing": OmegaConf.to_container(pre, resolve=True),
+        # the rule that tells the not valid pixels, with the option on only (it is in ens, not
+        # in preprocessing): the dataloaders of the next phases must use the same one
+        **({} if not_valid_cloud is None else {"not_valid": {
+            "options": not_valid_options,
+            "cloud_prob_threshold": float(not_valid_cloud[0]),
+            "cloud_prob_scale": float(not_valid_cloud[1]),
+        }}),
         "selection": selection,
         "composition": {split: {"n_cubes": len(split_list),
                                 "n_locations": len({location_of(f) for f in split_list})}

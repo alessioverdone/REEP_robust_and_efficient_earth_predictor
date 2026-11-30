@@ -52,9 +52,9 @@ preprocessing:
   # how the NaN of highresdynamic and mesodynamic are filled, in the preprocessing, the training and the test:
   #   spatial  = mean of the 3x3 neighbours; a cube with an entirely missing image is dropped
   #   temporal = mean of the adjacent instants (t+-1, then t+-2, then spatial, then 0), no cube dropped;
-  #              the folder gets the suffix _temporal (see src/dataset/nan_fill.py)
+  #              the folder gets the suffix _nant (see src/dataset/nan_fill.py)
   # n0_s0 and dif_v3_m5_all_cm were made with spatial (the option did not exist yet): do not change it
-  # here, with temporal the dataset would be n0_s0_temporal, another one, and the DiT would read other data.
+  # here, with temporal the dataset would be n0_s0_nant, another one, and the DiT would read other data.
   nan_options: spatial
   drop_static_nan_frac: null
   range_sample: 256

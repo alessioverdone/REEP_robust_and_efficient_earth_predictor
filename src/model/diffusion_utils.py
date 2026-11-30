@@ -36,7 +36,7 @@ from einops import rearrange
 from src.config import DiffusionCfg
 from src.dataset.dataset_info import dataset_identity, load_dataset_info
 from src.model.autoencoder_utils import append_history_row, get_vae
-from src.model.condition_utils import apply_weather, weather_info
+from src.model.condition_utils import apply_weather, check_conditioning_keys, weather_info
 from src.model.sgm import instantiate_from_config
 from src.model.sgm.modules.diffusionmodules.metric import EarthnetX_Metric
 from src.model.sgm.util import get_obj_from_str, default
@@ -1515,7 +1515,8 @@ def _inherit_history(state,
 def _load_weights_only(accelerator,
                        model,
                        conditioner,
-                       ckpt_dir):
+                       ckpt_dir,
+                       weather_source):
     """
     --validate_only: SOLO i pesi (model.safetensors / model_1.safetensors),
     senza accelerator.load_state: optimizer, scheduler e stato dei dataloader
@@ -1532,6 +1533,7 @@ def _load_weights_only(accelerator,
             f"[validate_only] {len(missing)} chiavi del modello mancano in "
             f"{os.path.join(ckpt_dir, 'model.safetensors')}: {missing[:5]} ..."
         )
+    check_conditioning_keys(unexpected, weather_source, "[validate_only]")
     if unexpected:
         logger.warning(f"[validate_only] chiavi inattese ignorate nel checkpoint: "
                        f"{unexpected[:5]} ...")
@@ -1592,7 +1594,8 @@ def configure_train(cfg,
         _load_weights_only(accelerator,
                            model,
                            conditioner,
-                           resume_from)
+                           resume_from,
+                           cfg.diffusion.weather.source)
         # the validation is labelled with the epoch the weights come from
         state.first_epoch = max(math.ceil(state.global_step / num_update_steps_per_epoch) - 1, 0)
         logger.info(f"[validate_only] pesi caricati da {resume_from} "

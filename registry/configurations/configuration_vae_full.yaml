@@ -1,0 +1,21 @@
+# Overlay su configuration_0.yaml: VAE (AutoencoderKL) su TUTTO il dataset (n0_s0).
+#
+#   python src/scripts/run_autoencoder_train.py --project_name vae_full --cfgdir configuration_0.yaml configuration_vae_full.yaml
+#
+# Stesso dataset di configuration_mae_pretrain.yaml / configuration_mae_finetune.yaml, quindi
+# VAE e MAE sono confrontabili. Il preprocessing si fa una volta sola (vedi configuration_mae_pretrain.yaml).
+
+data:
+  params:
+    resize: 128
+    
+preprocessing:
+  limit: 0                   # tutti i cubi -> data/preprocessed/n0_s0
+  nan_options: temporal
+  not_valid_options: temporal
+  stats_pixel: valid
+
+autoencoder:
+  batch_size: 64
+  num_workers: 8
+  type: vae

@@ -1,0 +1,28 @@
+# Overlay su configuration_0.yaml: VAE (AutoencoderKL) su TUTTO il dataset, con i pixel non validi
+# (nuvole: probabilita' > ens.cloud_prob_threshold) riempiti con gli istanti adiacenti, senza mischiare
+# contesto e target. Uguale a configuration_vae_full.yaml tranne le opzioni di preprocessing qui sotto.
+#
+# 1) preprocessing: legge UN SOLO yaml (sopra i default dello schema), quindi qui, dalla root:
+#      venv\Scripts\python -m src.dataset.preprocessing --cfgdir configuration_vae_full_nvt.yaml
+#    scrive data/preprocessed/n0_s0_valid_nvt (non tocca n0_s0)
+# 2) training:
+#      venv\Scripts\python src/scripts/run_autoencoder_train.py --project_name vae_full_nvt --cfgdir configuration_0.yaml configuration_vae_full_nvt.yaml
+#
+# Il DiT che usera' questo VAE va addestrato sullo stesso dataset (stesse opzioni): altrimenti il
+# dataloader si ferma con un errore.
+
+data:
+  params:
+    resize: 128
+
+preprocessing:
+  limit: 0                   # tutti i cubi
+  nan_options: temporal
+  stats_pixels: valid        # quantili senza le nuvole (non ci sono piu' nelle immagini riempite)
+  not_valid_options: temporal  # nuvole riempite con t+-1, poi t+-2, poi 3x3; mai attraverso contesto / target
+
+autoencoder:
+  batch_size: 32
+  num_workers: 4
+  type: vae
+  loss_pixels: all           # i pixel riempiti sono quelli che il DiT vedra': il VAE li deve ricostruire

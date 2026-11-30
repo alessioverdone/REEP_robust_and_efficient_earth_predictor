@@ -301,15 +301,36 @@ def load_condition_predictor(cfg: TrainCfg, device=None) -> ConditionPredictor:
 
 # ================================ WEATHER SOURCE ================================
 
+# modules of the DiT that the ablations of diffusion.weather.source remove
+CONDITIONING_MODULES = ("climate_embedder", "static_embedder")
+
+
+def check_conditioning_keys(unexpected, source: str, where: str) -> None:
+    """
+    A checkpoint with weights of the climate / static embedder, loaded in a DiT built
+    without them, comes from a run with another diffusion.weather.source: the weights are
+    not meant for this network and the loader would drop them with a warning. (The opposite
+    case, a network that has them and a checkpoint that has not, is a missing-key error.)
+    """
+    # the name is the first or, under the wrapper (diffusion_model.), the second part of the key
+    found = sorted({part for k in unexpected for part in k.split(".")[:2]
+                    if part in CONDITIONING_MODULES})
+    if found:
+        raise RuntimeError(f"{where}: the checkpoint has {', '.join(found)}, which the DiT of "
+                           f"diffusion.weather.source={source!r} does not have: it was trained "
+                           f"with another weather source, the weights do not fit this network")
+
+
 def load_weather_source(cfg: TrainCfg, device=None) -> Optional[ConditionPredictor]:
     """
     The frozen predictor of diffusion.weather, or None when the DiT reads the
-    observed weather (source 'ground_truth'). All the checks of
+    observed weather (source 'ground_truth') or no weather at all (the ablations
+    no_meteo, no_external_conditioning, no_conditioning). All the checks of
     load_condition_predictor apply; among them the windows: a DiT rebuilt at another
     length (extreme, seasonal without --autoregressive) does not fit a predictor that
     forecasts 20 frames from 10, and the error says so.
     """
-    if cfg.diffusion.weather.source == "ground_truth":
+    if cfg.diffusion.weather.source != "condition":
         return None
     return load_condition_predictor(cfg, device)
 

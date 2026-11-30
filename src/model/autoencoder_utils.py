@@ -173,12 +173,21 @@ def compute_ssim_torch(
     return ssim_map.mean()
 
 
-def reconstruction_loss_fn(recon, target):
+def reconstruction_loss_fn(recon, target, valid=None):
     """
     Loss di ricostruzione: SOLO MSE.
+
+    valid=None: la media su tutti i pixel. Con valid, (B, 1, H, W) a 1 sui pixel da usare
+    (autoencoder.loss_pixels=valid: quelli senza nuvole), l'errore quadratico e' mediato sui
+    soli pixel validi del batch, tutte le bande: ogni pixel valido pesa uguale, qualunque sia
+    l'immagine. Un batch senza nemmeno un pixel valido da' 0 (e gradiente nullo).
     """
-    loss = F.mse_loss(recon, target)
-    return loss
+    if valid is None:
+        return F.mse_loss(recon, target)
+    weights = valid.to(device=recon.device, dtype=recon.dtype)
+    squared = (recon - target) ** 2
+    n_valid = weights.sum() * target.shape[1]
+    return (squared * weights).sum() / n_valid.clamp_min(1.0)
 
 
 @torch.no_grad()

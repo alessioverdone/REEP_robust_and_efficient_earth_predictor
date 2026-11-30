@@ -1,0 +1,26 @@
+# Overlay su configuration_0.yaml: MAE, run 2 di 2 (finetune), su TUTTO il dataset (n0_s0).
+# E' il run che la fase 2 (diffusion) carica come first stage.
+#
+#   python src/scripts/run_autoencoder_train.py --project_name mae_fine --cfgdir configuration_0.yaml configuration_mae_finetune.yaml --set autoencoder.mae.init_from=registry/outputs/autoencoder/<timestamp del pretrain>
+#
+# init_from resta fuori dal file perche' dipende dal timestamp del pretrain. Senza init_from il
+# finetune parte da pesi casuali (controllo: serve a capire se il pretraining serve).
+
+preprocessing:
+  limit: 0
+  nan_options: spatial
+
+data:
+  params:
+    resize: 128
+
+autoencoder:
+  batch_size: 64
+  num_workers: 8
+  type: mae
+  mae:
+    stage: finetune
+    init_from: registry/outputs/autoencoder/2026-11-16_23-36-07
+    lr: 1.0e-4
+    warmup_epochs: 1
+    use_checkpoint: true

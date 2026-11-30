@@ -294,11 +294,17 @@ class MaskedAutoencoderViT(nn.Module):
 
         return self.decoder_pred(x)
 
-    def forward_loss(self, imgs, pred, mask, loss_on_all_patches=False):
+    def forward_loss(self, imgs, pred, mask, loss_on_all_patches=False, valid=None):
         """
         MSE per patch. Di default mediata sulle sole patch mascherate (obiettivo
         MAE); con loss_on_all_patches su tutte, che e' quello che serve quando il
         modello va usato come autoencoder (fase di finetune).
+
+        valid: None = ogni pixel conta. Altrimenti (N, 1, H, W) a 1 sui pixel da usare
+        (autoencoder.loss_pixels=valid, quelli senza nuvole): l'errore quadratico e'
+        mediato sui soli pixel validi delle patch scelte (le mascherate, o tutte), tutte
+        le bande. Senza pixel nuvolosi e' lo stesso numero di valid=None, perche' ogni
+        patch ha lo stesso numero di pixel.
         """
         target = self.patchify(imgs)
 
@@ -307,23 +313,34 @@ class MaskedAutoencoderViT(nn.Module):
             var = target.var(dim=-1, keepdim=True)
             target = (target - mean) / (var + 1.0e-6) ** 0.5
 
-        loss = ((pred - target) ** 2).mean(dim=-1)  # [N, L]
-
+        squared = (pred - target) ** 2  # [N, L, p*p*C]
         n_masked = mask.sum()
-        if loss_on_all_patches or n_masked == 0:
-            return loss.mean()
+        all_patches = loss_on_all_patches or n_masked == 0
 
-        return (loss * mask).sum() / n_masked
+        if valid is None:
+            loss = squared.mean(dim=-1)  # [N, L]
+            if all_patches:
+                return loss.mean()
+            return (loss * mask).sum() / n_masked
 
-    def forward(self, imgs, mask_ratio=0.75, loss_on_all_patches=False):
+        # the weights of every value of every patch, in the order of `squared`
+        weights = self.patchify(valid.to(dtype=squared.dtype).expand(-1, self.in_chans, -1, -1))
+        error = (squared * weights).sum(dim=-1)      # [N, L], valid pixels only
+        count = weights.sum(dim=-1)                  # [N, L], how many of them
+        if not all_patches:
+            error, count = error * mask, count * mask
+        return error.sum() / count.sum().clamp_min(1.0)
+
+    def forward(self, imgs, mask_ratio=0.75, loss_on_all_patches=False, valid=None):
         """
         Percorso di training MAE.
 
+        valid: see forward_loss.
         return: loss, pred [N, L, p*p*C], mask [N, L]
         """
         z, mask, ids_restore = self.forward_encoder(imgs, mask_ratio)
         pred = self.forward_decoder(z, ids_restore)
-        loss = self.forward_loss(imgs, pred, mask, loss_on_all_patches)
+        loss = self.forward_loss(imgs, pred, mask, loss_on_all_patches, valid)
         return loss, pred, mask
 
     # ------------------------------------------------- API da first stage

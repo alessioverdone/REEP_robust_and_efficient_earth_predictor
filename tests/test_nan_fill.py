@@ -247,11 +247,11 @@ def test_temporal_needs_a_context():
 # ------------------------------------------------------------------ config
 
 def test_suffix_and_derived_values():
-    assert nan_suffix("spatial") == "" and nan_suffix("temporal") == "_temporal"
+    assert nan_suffix("spatial") == "" and nan_suffix("temporal") == "_nant"
     spatial = load_config(CONFIGS_DIR / "configuration_0.yaml")
     temporal = load_config(CONFIGS_DIR / "configuration_0.yaml", overrides=["preprocessing.nan_options=temporal"])
-    assert temporal.preprocessing.name == spatial.preprocessing.name + "_temporal"
-    assert temporal.paths.preprocessed_dir.endswith("_temporal")
+    assert temporal.preprocessing.name == spatial.preprocessing.name + "_nant"
+    assert temporal.paths.preprocessed_dir.endswith("_nant")
     assert temporal.data.params.nan_options == temporal.condition.nan_options == "temporal"
     assert spatial.data.params.nan_options == "spatial"
     assert temporal.preprocessing.n_context == 10

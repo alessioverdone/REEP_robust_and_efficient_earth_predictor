@@ -27,7 +27,7 @@ import numpy as np
 
 from src.dataset.dataloader_s2_dif import (HIGHRES_DYNAMIC_KEY, HIGHRES_STATIC_KEY,
                                            MESO_DYNAMIC_KEY, S2DiffusionCubeDataset)
-from src.utils.ens_metrics import cloud_mask_tensor
+from src.utils.ens_metrics import cloud_mask_tensor, valid_mask
 
 logger = logging.getLogger(__name__)
 
@@ -75,15 +75,32 @@ def read_test_cube(ctx_path: Path, tgt_path: Path, n_context: int, n_target: int
                    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     (highresdynamic, highresstatic, mesodynamic, target highresdynamic) of a test cube,
-    in the format the training dataset reads from one file:
+    see read_test_cube_valid, of which this is the first four items.
+    """
+    return read_test_cube_valid(ctx_path, tgt_path, n_context, n_target, n_bands,
+                                steps_per_frame, None)[:4]
+
+
+def read_test_cube_valid(ctx_path: Path, tgt_path: Path, n_context: int, n_target: int,
+                         n_bands: int, steps_per_frame: int,
+                         cloud: Optional[Tuple[float, float]]
+                         ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+                                    Optional[np.ndarray]]:
+    """
+    (highresdynamic, highresstatic, mesodynamic, target highresdynamic, valid) of a test
+    cube, in the format the training dataset reads from one file:
 
     - highresdynamic: the frames of the context and the target joined on the time
       axis, keeping the first n_bands bands (blue, green, red, nir; the others are masks);
     - highresstatic, mesostatic: from the context;
     - mesodynamic: the days of the context and those of the target joined, unless the
       context already covers all of them;
-    - the last array is the highresdynamic of the target with ALL its channels: the cloud
-      channels of the frames to predict, for the cloud mask.
+    - the fourth array is the highresdynamic of the target with ALL its channels: the cloud
+      channels of the frames to predict, for the cloud mask;
+    - valid: with cloud = (cloud_prob_threshold, cloud_prob_scale), the (T, H, W) bool mask
+      of the valid pixels of ALL the frames, context and target, each read from the cloud
+      channel of its own file (the joined highresdynamic has no cloud channel left);
+      None without cloud.
 
     If something does not fit (frames, bands, days of weather) it raises ValueError with
     the shapes, instead of producing a shifted cube.
@@ -100,6 +117,9 @@ def read_test_cube(ctx_path: Path, tgt_path: Path, n_context: int, n_target: int
                              f"{hd_c.shape[2]} in the context and {hd_t.shape[2]} in the target")
 
         hd = np.concatenate([hd_c[:, :, :n_bands], hd_t[:, :, :n_bands]], axis=3)
+        valid = None
+        if cloud is not None:
+            valid = np.concatenate([valid_mask(hd_c, *cloud), valid_mask(hd_t, *cloud)], axis=0)
 
         static_src = ctx if HIGHRES_STATIC_KEY in ctx.files else tgt
         if HIGHRES_STATIC_KEY not in static_src.files:
@@ -119,7 +139,7 @@ def read_test_cube(ctx_path: Path, tgt_path: Path, n_context: int, n_target: int
                 f"({n_context + n_target} frames x {steps_per_frame}), found "
                 f"{md_c.shape[3]} in the context and "
                 f"{'none' if md_t is None else md_t.shape[3]} in the target")
-    return hd, hs, md, hd_t
+    return hd, hs, md, hd_t, valid
 
 
 class EarthNetTestDataset(S2DiffusionCubeDataset):
@@ -146,10 +166,11 @@ class EarthNetTestDataset(S2DiffusionCubeDataset):
     def __getitem__(self, idx: int):
         path = self.files[idx]
         ctx_path, tgt_path = self.pairs[str(path)]
-        hd, hs, md, hd_target = read_test_cube(Path(ctx_path), Path(tgt_path), self.n_context,
-                                               self.n_predict, self.n_channels,
-                                               self.steps_per_frame)
-        item = self._build_item(path, hd, hs, md)
+        # not_valid_options: the valid pixels of the context too, from its own cloud channel
+        hd, hs, md, hd_target, valid = read_test_cube_valid(
+            Path(ctx_path), Path(tgt_path), self.n_context, self.n_predict, self.n_channels,
+            self.steps_per_frame, self.cloud_rule if self.not_valid_options else None)
+        item = self._build_item(path, hd, hs, md, valid=valid)
         if self.cloud is not None:
             mask = cloud_mask_tensor(hd_target, self.cloud[0], self.cloud[1], self.resize)
             if item.pop("hflip", False):

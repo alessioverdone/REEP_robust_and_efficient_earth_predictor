@@ -269,7 +269,8 @@ def autocast_context(device: torch.device, mixed_precision: str):
     return torch.autocast(device_type=device.type, dtype=dtype)
 
 
-def load_weights(module: torch.nn.Module, path: Path, label: str) -> None:
+def load_weights(module: torch.nn.Module, path: Path, label: str,
+                 weather_source: Optional[str] = None) -> None:
     """
     Carica i pesi con la severita' della validazione del trainer: una chiave
     mancante lascerebbe parametri inizializzati a caso e la predizione non
@@ -295,6 +296,9 @@ def load_weights(module: torch.nn.Module, path: Path, label: str) -> None:
     missing = [k for k in missing if k not in resized]
     if missing:
         raise SystemExit(f"{label}: {len(missing)} chiavi mancanti in {path}, es. {missing[:5]}")
+    if weather_source is not None:
+        from src.model.condition_utils import check_conditioning_keys
+        check_conditioning_keys(unexpected, weather_source, label)
     if unexpected:
         log.warning(f"{label}: {len(unexpected)} chiavi inattese ignorate, es. {unexpected[:5]}")
     if resized:
@@ -355,13 +359,21 @@ def override_weather(cfg, source: str, checkpoint: Optional[str]) -> None:
     was trained with) unless the command line says otherwise, e.g. a DiT trained on the
     observed weather evaluated on the forecast of a Mamba. cfg is modified in place.
     """
+    from src.config import WeatherCfg
     weather = cfg.diffusion.weather
-    if source != WEATHER_FROM_CONFIG:
+    if source != WEATHER_FROM_CONFIG and source != weather.source:
+        # ground_truth <-> condition run on the same network. The ablations (no_*) change
+        # the network itself: their weights fit only the mode they were trained with.
+        if source not in WeatherCfg.DATA_SOURCES or weather.source not in WeatherCfg.DATA_SOURCES:
+            raise SystemExit(
+                f"--weather-source {source}: the run was trained with diffusion.weather.source="
+                f"{weather.source}, a different network. Only {' <-> '.join(WeatherCfg.DATA_SOURCES)} "
+                f"can be exchanged at inference; the ablations must be evaluated as trained.")
         weather.source = source
     if checkpoint is not None:
         weather.condition_path = checkpoint
-        if weather.source == "ground_truth":
-            log.warning("--weather-checkpoint is ignored: the weather source is ground_truth")
+        if weather.source != "condition":
+            log.warning(f"--weather-checkpoint is ignored: the weather source is {weather.source}")
 
 
 def add_weather_arguments(parser: argparse.ArgumentParser) -> None:
@@ -396,7 +408,7 @@ def load_dit(cfg, ckpt_dir: Path, device: torch.device) -> DitBundle:
 
     model = instantiate_from_config(diffusion.network_config)
     model = get_obj_from_str(diffusion.network_wrapper)(model, compile_model=diffusion.compile_model)
-    load_weights(model, ckpt_dir / "model.safetensors", "model")
+    load_weights(model, ckpt_dir / "model.safetensors", "model", diffusion.weather.source)
     model = model.to(device, dtype=weight_dtype).eval()
 
     conditioner = instantiate_from_config(diffusion.conditioner_config)
@@ -571,6 +583,10 @@ def build_eval_dataset(cfg, files: Sequence[Path], n_context: int, n_target: int
         # the way the model was trained to see the missing values (runs saved before
         # the option existed have no key: spatial)
         nan_options=p.get("nan_options", "spatial"),
+        # the same for the cloudy pixels (runs saved before the option: None, they stay)
+        not_valid_options=p.get("not_valid_options", None),
+        cloud_prob_threshold=p.get("cloud_prob_threshold", 0.20),
+        cloud_prob_scale=p.get("cloud_prob_scale", 100.0),
     )
     if pairs is not None:
         return EarthNetTestDataset(pairs=pairs, cloud=cloud, **kwargs)

@@ -1,0 +1,28 @@
+# Overlay su configuration_0.yaml: MAE, run 1 di 2 (pretrain), su TUTTO il dataset (n0_s0).
+#
+#   python src/scripts/run_autoencoder_train.py --project_name mae_pre --cfgdir configuration_0.yaml configuration_mae_pretrain.yaml
+#
+# Serve data/preprocessed/n0_s0 con i .npy (train_T10.npy, val_T10.npy, manifest.json):
+#   python src/dataset/preprocessing.py --cfgdir configuration_mae_pretrain.yaml --overwrite
+# (preprocessing.py legge un solo yaml, qui sopra i default dello schema, che coincidono con il
+# config.yaml con cui e' stato fatto n0_s0: limit_after_drop false, val_frac 0.1, seed 0.
+# --overwrite serve perche' n0_s0 contiene gia' un dataset fatto con --stats-only)
+#
+# Il pretrain NON e' un first stage utilizzabile: serve solo da inizializzazione del finetune
+# (configuration_mae_finetune.yaml).
+
+preprocessing:
+  limit: 0                   # tutti i cubi -> data/preprocessed/n0_s0
+  nan_options: spatial       # lo stesso con cui e' stato addestrato il DiT (n0_s0)
+
+data:
+  params:
+    resize: 128
+
+autoencoder:
+  batch_size: 64
+  num_workers: 8
+  type: mae
+  mae:
+    stage: pretrain
+    init_from: null

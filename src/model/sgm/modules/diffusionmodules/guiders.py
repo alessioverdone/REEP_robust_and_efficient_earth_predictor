@@ -52,13 +52,27 @@ class VanillaCFG:
 
 
 class IdentityGuider:
+    """
+    No guidance: a single (conditional) pass, no doubled batch. It takes the same
+    arguments as VanillaCFG, so that it can replace it in the samplers of this project
+    (the scale of the config is accepted and ignored).
+    """
+
+    def __init__(self, scale=None, dyn_thresh_config=None):
+        pass
+
     def __call__(self, x, sigma):
         return x
 
-    def prepare_inputs(self, x, s, c, uc):
+    def prepare_inputs(self, x, s, c, uc, past_images=None, noise_image_num=None):
+        if past_images is None:
+            # legacy call of the samplers of sgm (no past images)
+            return x, s, {k: c[k] for k in c}
+
         c_out = dict()
-
         for k in c:
-            c_out[k] = c[k]
-
-        return x, s, c_out
+            if k in ["vector", "crossattn", "concat"]:
+                c_out[k] = c[k]
+        b, tc, h, w = x.shape
+        x = x.view(b, noise_image_num, -1, h, w).contiguous()
+        return x, s, c_out, past_images

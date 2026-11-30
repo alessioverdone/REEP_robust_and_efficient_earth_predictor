@@ -118,10 +118,12 @@ class Attention(nn.Module):
         h_noise = int(x.shape[1]**0.5)  # 要求输入图像长宽相等
 
         output = rearrange(x, "(b t) (h w) c -> b c t h w", t=self.image_time_length, h=h_noise).contiguous()
-        static_var = rearrange(static_var, "b (h w) c -> b c h w", h=h_noise).contiguous()
-        output = torch.cat([static_var.unsqueeze(2), output], dim=2)  # 输入的static_var形状为b,c,h,w, 拼接后形状为 b c t+1 h w
-        output = self.temporal_transformer_block(output, temb=None, encoder_hidden_states=None)  # b c t+1 h w
-        output = output[:,:,1:,...]  #  b c t h w
+        if static_var is not None:
+            static_var = rearrange(static_var, "b (h w) c -> b c h w", h=h_noise).contiguous()
+            output = torch.cat([static_var.unsqueeze(2), output], dim=2)  # 输入的static_var形状为b,c,h,w, 拼接后形状为 b c t+1 h w
+        output = self.temporal_transformer_block(output, temb=None, encoder_hidden_states=None)  # b c t+1 h w (b c t h w without static_var)
+        if static_var is not None:
+            output = output[:,:,1:,...]  #  b c t h w
         output = rearrange(output, "b c t h w -> (b t) (h w) c").contiguous()
         output = output + x
 
@@ -308,8 +310,27 @@ class DiT(nn.Module):
         vae_down_ratio=8,
         temporal_module_kwargs=None,
         time_embed_repeat="repeat",
+        use_weather=True,
+        use_static=True,
+        use_frame_embedding=True,
     ):
         super().__init__()
+        # Conditioning ablations (diffusion.weather.source, see WeatherCfg in src/config.py):
+        #   use_weather         the weather (climate_var) reaches the network
+        #   use_static          the DEM (static_var) reaches the network
+        #   use_frame_embedding the frame-index embedding of ClimateEmbedder (sinusoidal PE
+        #                       + MLP) is added to the timestep embedding c of the adaLN
+        # The flags are properties of the network: whatever the batch holds, an input the
+        # network does not use is ignored, so training and inference cannot disagree.
+        # Without the weather, the embedder gets zeros: the frame embedding is exactly the
+        # one of the weather runs and only the information of the weather is gone.
+        if use_weather and not use_frame_embedding:
+            raise ValueError("use_weather needs use_frame_embedding: the weather goes through "
+                             "ClimateEmbedder, which holds the frame embedding")
+        self.use_weather = use_weather
+        self.use_static = use_static
+        self.use_frame_embedding = use_frame_embedding
+        self.climate_channel = climate_channel
         self.learn_sigma = learn_sigma
         self.in_channels = in_channels
         self.out_channels = in_channels * 2 if learn_sigma else in_channels
@@ -348,9 +369,13 @@ class DiT(nn.Module):
 
         self.x_embedder = PatchEmbed(input_size, patch_size, in_channels, hidden_size, bias=True)
         self.t_embedder = TimestepEmbedder(hidden_size)
-        self.climate_embedder = ClimateEmbedder(climate_channel, hidden_size, image_time_length)
+        # no climate_embedder / static_embedder when the ablation drops them: no unused
+        # parameters (DDP), and a checkpoint of another mode does not load by mistake
+        self.climate_embedder = (ClimateEmbedder(climate_channel, hidden_size, image_time_length)
+                                 if use_frame_embedding else None)
         # 静态变量需要从原始大小进行embedding,而遥感图像只需要从latent space里面embedding
-        self.static_embedder = PatchEmbed(input_size*vae_down_ratio, patch_size*vae_down_ratio, static_channel, hidden_size, bias=True)
+        self.static_embedder = (PatchEmbed(input_size*vae_down_ratio, patch_size*vae_down_ratio, static_channel, hidden_size, bias=True)
+                                if use_static else None)
         # self.y_embedder = LabelEmbedder(num_classes, hidden_size, class_dropout_prob)
         num_patches = self.x_embedder.num_patches
         # Will use fixed sin-cos embedding:
@@ -383,9 +408,10 @@ class DiT(nn.Module):
         nn.init.constant_(self.x_embedder.proj.bias, 0)
 
         # Initialize patch_embed like nn.Linear (instead of nn.Conv2d):
-        w = self.static_embedder.proj.weight.data
-        nn.init.xavier_uniform_(w.view([w.shape[0], -1]))
-        nn.init.constant_(self.static_embedder.proj.bias, 0)
+        if self.static_embedder is not None:
+            w = self.static_embedder.proj.weight.data
+            nn.init.xavier_uniform_(w.view([w.shape[0], -1]))
+            nn.init.constant_(self.static_embedder.proj.bias, 0)
 
         # Initialize label embedding table:
         # nn.init.normal_(self.y_embedder.embedding_table.weight, std=0.02)
@@ -395,8 +421,9 @@ class DiT(nn.Module):
         nn.init.normal_(self.t_embedder.mlp[2].weight, std=0.02)
 
         # Initialize climate embedding MLP:
-        nn.init.normal_(self.climate_embedder.mlp[0].weight, std=0.02)
-        nn.init.normal_(self.climate_embedder.mlp[2].weight, std=0.02)
+        if self.climate_embedder is not None:
+            nn.init.normal_(self.climate_embedder.mlp[0].weight, std=0.02)
+            nn.init.normal_(self.climate_embedder.mlp[2].weight, std=0.02)
 
         # Zero-out adaLN modulation layers in DiT blocks:
         for block in self.blocks:
@@ -430,7 +457,7 @@ class DiT(nn.Module):
             return outputs
         return ckpt_forward
 
-    def forward(self, x, t, static_var, climate_var):
+    def forward(self, x, t, static_var=None, climate_var=None):
         """
         Forward pass of DiT.
         x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
@@ -474,9 +501,20 @@ class DiT(nn.Module):
             t = t.repeat_interleave(self.image_time_length, dim=0) # b*t, c
         else:
             t = t.repeat(self.image_time_length, 1) # b*t, c
-        static_var = self.static_embedder(static_var)  # b,c,h,w
-        climate_var = self.climate_embedder(climate_var)  # b*t,c
-        c = t + climate_var # b*t, c (N,C)
+        if self.use_static:
+            static_var = self.static_embedder(static_var)  # b,c,h,w
+        else:
+            static_var = None  # no DEM token in the temporal attention
+        if self.use_frame_embedding:
+            if not self.use_weather:
+                # the weather of the batch is ignored: zeros keep the frame embedding of
+                # the weather runs (positional encoding of ClimateEmbedder) and nothing else
+                climate_var = torch.zeros(b_in, self.image_time_length, self.climate_channel,
+                                          device=x.device, dtype=x.dtype)
+            climate_var = self.climate_embedder(climate_var)  # b*t,c
+            c = t + climate_var # b*t, c (N,C)
+        else:
+            c = t # b*t, c (N,C): no weather, no frame embedding
         # y = self.y_embedder(y, self.training)    # (N, D)
         # c = t + y                                # (N, D)
         # c = t                                # (N, D) y=None

@@ -52,8 +52,10 @@ are the `preprocessing` section of the config (no command-line defaults):
 | `limit_after_drop` | `false`: `limit` cubes are sampled, then the bad ones are dropped (the dataset ends up smaller); `true`: `limit` counts the cubes left **after** the drop |
 | `val_frac`, `seed` | split **by location** into train / val |
 | `times` | temporal versions of the `.npy` files for the autoencoder (must contain `autoencoder.T`) |
-| `name` | folder under `data/preprocessed/`, default `n${limit}_s${seed}` (plus `_temporal` with `nan_options: temporal`) |
+| `name` | folder under `data/preprocessed/`, default `n${limit}_s${seed}` (plus `_nant` with `nan_options: temporal`, `_valid` with `stats_pixels: valid`, `_nvs` / `_nvt` with `not_valid_options: spatial` / `temporal`, in this order, e.g. `n0_s0_nant_valid_nvt`) |
 | `nan_options` | how the missing values (NaN) are filled, here and in the training / test dataloader: `spatial` (default) or `temporal` |
+| `stats_pixels` | pixels the normalization statistics (q05 / q95 of each band → `lo` / `hi` in `stats.json`) are computed on: `all` (default) every finite pixel, clouds included; `valid` only the cloud-free ones, with the rule of the ENS (`ens.cloud_prob_threshold` / `ens.cloud_prob_scale`). Clouds are bright, so without them `hi` can drop back to 1. Only the statistics change (same cubes, same instants, same pixels in the `.npy` files); the folder gets the suffix `_valid` (e.g. `n0_s0_valid`) |
+| `not_valid_options` | what is done with the **not valid pixels** of `highresdynamic` (cloud probability above `ens.cloud_prob_threshold`, same rule as the ENS), here and in the training / test dataloader: `null` (default) they stay in the images; `spatial` / `temporal` they are treated as missing and filled like `nan_options` (3x3 mean / mean of the same pixel at t±1, else t±2, else 3x3, never across context / target). Independent of `nan_options`: the cloudy pixels are filled first, from valid neighbours only, then the NaN. A cloudy pixel nobody can fill (e.g. an entirely cloudy image with `spatial`) keeps its value, no cube is dropped. Statistics and kept instants do not change (use `stats_pixels: valid` to keep the clouds out of the quantiles too); the folder gets the suffix `_nvs` / `_nvt`; a dataset preprocessed with one option (or cloud rule) is refused by a config with another |
 
 Reads `data/raw/train/`, writes into `data/preprocessed/<name>/`:
 
@@ -96,6 +98,17 @@ VAE `down_ratio` must be `2 ** (len(block_out_channels) - 1)`, for the MAE it is
 the patch size. The training resolution is `data.params.resize`: for faster
 experiments, `--set data.params.resize=64` (the `.npy` files stay at 128,
 batches are downsampled on the GPU).
+
+`autoencoder.loss_pixels` (vae and mae) chooses the pixels of the reconstruction loss, and of
+the validation `loss` that picks `best.pt`: `all` (default) every pixel, clouds included;
+`valid` only the cloud-free ones, with the rule of the ENS (`ens.cloud_prob_threshold` /
+`ens.cloud_prob_scale`), the squared error averaged over the valid pixels of the batch. The cloud
+probability is not in the `.npy` files: the first run with `valid` reads it from the original
+cubes and writes `<split>_T<T>_valid_thr<threshold>_scale<scale>.npy` next to them
+(`src/dataset/valid_mask.py`, reused by the next runs; with `data.params.resize` below 128 a
+pixel is valid only if all the pixels it averages are). `val_mse`, `val_psnr` and `val_ssim` stay
+on every pixel, so runs with a different `loss_pixels` compare on the same numbers. The clouds
+stay in the input: only the loss ignores them.
 
 Train and validation are the two `.npy` files of the preprocessed
 dataset (`paths.preprocessed_dir`): nothing is split here. At the end of the
@@ -363,13 +376,38 @@ chooses:
 ```yaml
 diffusion:
   weather:
-    source: ground_truth      # ground_truth | condition
+    source: ground_truth      # ground_truth | condition | no_meteo | no_external_conditioning | no_conditioning
     condition_path: null      # best.pt of a condition run, or latest; null = condition.pretrained_path
 ```
 
 - `ground_truth` (default): the weather observed in the cube, as the model has always done.
 - `condition`: the forecast of the frozen Condition Predictor (Mamba, step 3b), made from the observed
   weather of the 10 context frames. The observed weather of the future is never read.
+
+Three ablations of the conditioning change the **network**, not only the data (no Condition Predictor is
+loaded; the three flags `diffusion.network_config.params.use_weather / use_static / use_frame_embedding`
+are derived from the source):
+
+| `source` | weather | DEM | frame embedding in the adaLN |
+|---|---|---|---|
+| `ground_truth`, `condition` | yes | yes | yes |
+| `no_meteo` | no | yes | yes |
+| `no_external_conditioning` | no | no | yes |
+| `no_conditioning` | no | no | no (`c` = sigma embedding) |
+
+The frame embedding is the sinusoidal positional encoding of `ClimateEmbedder` (fed with zeros when the
+weather is off, so it is the same as in the weather runs). The positional encodings of the backbone
+(`input_pos_encoder`, temporal attention) are part of the architecture and stay in every mode. Without
+weather and DEM the guidance of `VanillaCFG` would be the identity, so the guider becomes `IdentityGuider`
+(one pass instead of two). Train, validation and test read the same source from the config of the run,
+and a checkpoint of another mode is refused when loaded. All the ablations from one config, no new yaml:
+
+```bash
+for s in no_meteo no_external_conditioning no_conditioning; do
+  python src/scripts/run_diffusion_train.py --cfgdir configuration_small.yaml \
+      --project_name small_$s --set diffusion.weather.source=$s
+done
+```
 
 It holds everywhere the DiT reads a batch: training, validation, ENS on the training cubes, the
 `test_eval` at the end, and `evaluate_ens.py` / `inference_visualization.py`, which read the choice
@@ -384,7 +422,8 @@ python src/scripts/inference_visualization.py --type dit --model latest --split 
 ```
 
 `--weather-source` is `config` (default, what the run says), `ground_truth` or `condition`;
-`--weather-checkpoint` is a `best.pt` or `latest`.
+`--weather-checkpoint` is a `best.pt` or `latest`. Only `ground_truth` and `condition` can be exchanged
+(same network): a run trained with `no_*` is evaluated as trained, and asking for another source stops.
 
 The predictor must fit what the DiT reads, and `load_condition_predictor` stops otherwise: same
 dataset (id), same frames (10 -> 20), `data.params.meso_agg` equal to the one it was trained with
@@ -427,6 +466,7 @@ a piece of its name, or `latest`):
 python src/scripts/evaluate_ens.py    --model latest --split val iid ood extreme seasonal --num-samples 5
 python src/scripts/evaluate_ens.py    --model latest --split extreme seasonal --autoregressive   # *_autoreg files
 python src/scripts/evaluate_ae_ens.py --model latest --split train val iid          # autoencoder only
+python src/scripts/evaluate_ae_ens_emd.py --model latest --split iid                # autoencoder, clouds out of the input
 python src/scripts/inference_visualization.py --type dit --model latest --split val iid --num-samples 3
 ```
 
@@ -434,6 +474,15 @@ python src/scripts/inference_visualization.py --type dit --model latest --split 
 (a partial evaluation, `--subset N` or `--max-cubes N`, gets a `_subsetN` / `_firstN` suffix
 so that it does not overwrite the one of the whole split); `inference_visualization.py`
 writes the figures into `<run>/results/predictions/`.
+
+`evaluate_ae_ens_emd.py` is a diagnostic with the oracle, not a number to report: before the
+autoencoder sees the target frames, every cloudy pixel (mask of the ENS) is replaced, band by band,
+by the median of the same pixel over the cloud-free instants of the cube, and the reconstruction is
+scored against the original target next to the plain one (same cubes, same noise of OLS). It tells
+how much the ENS of the autoencoder would gain if the clouds did not enter it, in particular the EMD,
+whose CDF of the prediction counts every instant and the one of the target only the valid ones. It
+takes the arguments of `evaluate_ae_ens.py` plus `--no-baseline`, and writes
+`metrics_results_medianfill_<split>_K_<K>.{json,csv}`.
 
 `evaluate_ens.py` scores on separate processes (`--scoring-workers`) while the GPU predicts the next
 batch, and logs the peak VRAM at the end of each split: above ~90% of the memory the inference
@@ -512,6 +561,7 @@ src/
                            di tutto: qui si leggono e si cambiano i parametri
   dataset/                 download, preprocessing, dataset dell'autoencoder
     dataset_info.py        dataset.json: split lists and dataset id, read by both phases
+    valid_mask.py          cloud-free mask of the images of a split (autoencoder.loss_pixels=valid)
     meso_series.py         passo 3b: serie del meteo per cubo, normalizzazione, dataset
   model/                   architetture e funzioni delle due fasi
     sgm/                   DiT, sampler, denoiser, loss (da Stable Diffusion)
@@ -535,6 +585,7 @@ src/
     evaluate_condition.py      passo 3b: valutazione sugli split di test
     run_diffusion_train.py     punto d'ingresso fase 2
     measure_latent_stats.py    adds the per-channel latent stats to an older VAE run
+    evaluate_ae_ens_emd.py     ENS of the autoencoder with the cloudy pixels of the input replaced by the median
     run_sweep.py               entry point of a hyperparameter search
   utils/
     metrics.py             MAE, MSE, RMSE, RSE, CORR (passo 3b)

@@ -116,8 +116,10 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from src.dataset.dataset_info import load_dataset_info, split_files
-from src.dataset.nan_fill import (NAN_OPTIONS, SPATIAL, TEMPORAL, check_nan_options, fill_highres,
-                                   fill_meso_cells, fill_spatial, regional_mean_fill)
+from src.dataset.nan_fill import (NAN_OPTIONS, NOT_VALID_OPTIONS, SPATIAL, TEMPORAL, check_nan_options,
+                                   check_not_valid_options, fill_highres, fill_meso_cells,
+                                   fill_not_valid, fill_spatial, regional_mean_fill)
+from src.utils.ens_metrics import valid_mask
 
 # Niente print: tutto passa da qui, cosi' finisce anche nel file di log che il
 # run aggancia al logger root (artifacts/train.log, vedi src/training/runtime.py).
@@ -182,10 +184,16 @@ def load_highres_dynamic(
     n_time: int = 30,
     n_context: Optional[int] = None,
     nan_options: str = SPATIAL,
+    not_valid_options: Optional[str] = None,
+    cloud: Optional[Tuple[float, float]] = None,
 ) -> Tuple[np.ndarray, int]:
     """
     highresdynamic (H, W, C, T) -> (T, n_bands, H, W) float32, piu' il numero di
     valori che non e' riuscito a riempire.
+
+    not_valid_options (None / "spatial" / "temporal", src/dataset/nan_fill.py): i pixel
+    con nuvole sono riempiti come se mancassero, PRIMA dei NaN veri; `cloud` =
+    (cloud_prob_threshold, cloud_prob_scale) dice quali sono, dal canale delle nuvole di hd.
 
     I buchi sono chiusi come nel preprocessing: nan_options="spatial" con
     l'interpolazione 3x3, "temporal" con la media degli istanti adiacenti dello
@@ -201,7 +209,8 @@ def load_highres_dynamic(
     with np.load(path) as z:
         hd = z[HIGHRES_DYNAMIC_KEY]
     return highres_dynamic_from_array(hd, path, n_bands=n_bands, n_time=n_time,
-                                      n_context=n_context, nan_options=nan_options)
+                                      n_context=n_context, nan_options=nan_options,
+                                      not_valid_options=not_valid_options, cloud=cloud)
 
 
 def highres_dynamic_from_array(
@@ -211,6 +220,9 @@ def highres_dynamic_from_array(
     n_time: int = 30,
     n_context: Optional[int] = None,
     nan_options: str = SPATIAL,
+    not_valid_options: Optional[str] = None,
+    cloud: Optional[Tuple[float, float]] = None,
+    valid: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, int]:
     """
     The computation of load_highres_dynamic on an array already in memory:
@@ -218,6 +230,11 @@ def highres_dynamic_from_array(
     nobody could fill. It serves the cubes read from two files (context and
     target of the EarthNet test splits, see src/dataset/test_cubes.py). `source` only
     names the array in the error messages.
+
+    With not_valid_options the not valid (cloudy) pixels are filled first, as if they were
+    missing: `valid` (T, H, W) bool, False = not valid, when the caller has it (the test
+    cubes, whose hd carries no cloud channel); otherwise it is read from the cloud channel
+    of hd with `cloud` = (cloud_prob_threshold, cloud_prob_scale).
     """
     path = source
     if hd.ndim != 4 or hd.shape[:2] != EXPECTED_HW:
@@ -232,9 +249,21 @@ def highres_dynamic_from_array(
     x = np.ascontiguousarray(np.transpose(x, (3, 2, 0, 1)))  # (T, B, H, W)
 
     check_nan_options(nan_options)
-    if nan_options == TEMPORAL and not 0 < (n_context or 0) < n_time:
-        raise ValueError(f"{path}: nan_options='temporal' needs 0 < n_context < n_time, "
+    not_valid_options = check_not_valid_options(not_valid_options)
+    if TEMPORAL in (nan_options, not_valid_options) and not 0 < (n_context or 0) < n_time:
+        raise ValueError(f"{path}: nan_options={nan_options!r} / not_valid_options="
+                         f"{not_valid_options!r}: 'temporal' needs 0 < n_context < n_time, "
                          f"found n_context={n_context}, n_time={n_time}")
+    if not_valid_options is not None:
+        if valid is None:
+            if cloud is None:
+                raise ValueError(f"{path}: not_valid_options={not_valid_options!r} needs cloud = "
+                                 f"(cloud_prob_threshold, cloud_prob_scale) or the valid mask")
+            if hd.shape[2] <= n_bands:
+                raise ValueError(f"{path}: {HIGHRES_DYNAMIC_KEY} has {hd.shape[2]} channels, the "
+                                 f"first {n_bands} are the bands: no cloud channel to read")
+            valid = valid_mask(hd[:, :, :, :n_time], cloud[0], cloud[1])
+        fill_not_valid(x, valid[:n_time], n_context, not_valid_options)
     unfixable = fill_highres(x, n_context, nan_options)["unfixable"]
     return x, unfixable
 
@@ -725,10 +754,16 @@ class S2DiffusionCubeDataset(Dataset):
         dtype: torch.dtype = torch.float16,
         resize: Optional[int] = None,
         nan_options: str = SPATIAL,
+        not_valid_options: Optional[str] = None,
+        cloud_prob_threshold: float = 0.20,
+        cloud_prob_scale: float = 100.0,
     ):
         super().__init__()
 
         self.nan_options = check_nan_options(nan_options)
+        # what the cloudy pixels become (None = they stay) and the ENS rule that tells them
+        self.not_valid_options = check_not_valid_options(not_valid_options)
+        self.cloud_rule = (float(cloud_prob_threshold), float(cloud_prob_scale))
         if meso_time_span not in ("all", "future"):
             raise ValueError(f"meso_time_span deve essere 'all' o 'future', non {meso_time_span}")
 
@@ -790,12 +825,17 @@ class S2DiffusionCubeDataset(Dataset):
         return self._build_item(path, hd, hs, md)
 
     def _build_item(self, path: Path, hd: np.ndarray, hs: np.ndarray,
-                    md: np.ndarray) -> Dict[str, Any]:
-        """The item of a cube whose raw arrays are in memory (see _read_arrays)."""
+                    md: np.ndarray, valid: Optional[np.ndarray] = None) -> Dict[str, Any]:
+        """
+        The item of a cube whose raw arrays are in memory (see _read_arrays). `valid`
+        (T, H, W) bool: the valid pixels, for the cubes whose hd has no cloud channel
+        (not_valid_options only; the training cubes need nothing, hd has it).
+        """
         # --- highresdynamic: 30 frame nello stesso spazio dell'autoencoder ---
         imgs, unfixable = highres_dynamic_from_array(
             hd, path, n_bands=self.n_channels, n_time=self.T,
             n_context=self.n_context, nan_options=self.nan_options,
+            not_valid_options=self.not_valid_options, cloud=self.cloud_rule, valid=valid,
         )
         imgs = minmax_pm1(imgs, self.highres_lo, self.highres_hi)
 
@@ -934,10 +974,16 @@ class S2TemporalDataModule(_DataModuleBase):
         dtype: torch.dtype = torch.float16,
         debug_first_batch: bool = False,
         nan_options: str = SPATIAL,
+        not_valid_options: Optional[str] = None,
+        cloud_prob_threshold: float = 0.20,
+        cloud_prob_scale: float = 100.0,
     ):
         super().__init__()
 
         self.nan_options = check_nan_options(nan_options)
+        self.not_valid_options = check_not_valid_options(not_valid_options)
+        self.cloud_prob_threshold = float(cloud_prob_threshold)
+        self.cloud_prob_scale = float(cloud_prob_scale)
         if isinstance(dtype, str):
             dtype = DTYPE_MAP.get(dtype, getattr(torch, dtype))
         self.dtype = dtype
@@ -1026,6 +1072,26 @@ class S2TemporalDataModule(_DataModuleBase):
                 f"the dataloader fills the missing values with {self.nan_options!r}: "
                 f"set preprocessing.nan_options={built_with!r} (or rerun the preprocessing)."
             )
+        # the cloudy pixels: the images of the autoencoder were filled with the same option and
+        # the same cloud rule (absent in the datasets that never had the option: None)
+        nv_built = check_not_valid_options(info.get("preprocessing", {}).get("not_valid_options"))
+        if nv_built != self.not_valid_options:
+            raise RuntimeError(
+                f"{self.dataset_json} was preprocessed with not_valid_options={nv_built!r}, "
+                f"the dataloader uses {self.not_valid_options!r}: set "
+                f"preprocessing.not_valid_options={nv_built!r} (or rerun the preprocessing)."
+            )
+        nv_rule = info.get("not_valid")
+        if nv_rule is not None and (
+                abs(nv_rule["cloud_prob_threshold"] - self.cloud_prob_threshold) > 1e-9
+                or abs(nv_rule["cloud_prob_scale"] - self.cloud_prob_scale) > 1e-9):
+            raise RuntimeError(
+                f"{self.dataset_json}: the not valid pixels were filled with cloud probability "
+                f"threshold {nv_rule['cloud_prob_threshold']:g} / scale "
+                f"{nv_rule['cloud_prob_scale']:g}, the dataloader uses "
+                f"{self.cloud_prob_threshold:g} / {self.cloud_prob_scale:g} "
+                f"(ens.cloud_prob_threshold / ens.cloud_prob_scale)."
+            )
         train = split_files(info,
                             "train",
                             self.data_root)
@@ -1096,6 +1162,9 @@ class S2TemporalDataModule(_DataModuleBase):
             dtype=self.dtype,
             resize=self.resize,
             nan_options=self.nan_options,
+            not_valid_options=self.not_valid_options,
+            cloud_prob_threshold=self.cloud_prob_threshold,
+            cloud_prob_scale=self.cloud_prob_scale,
         )
 
         self.train_dataset = S2DiffusionCubeDataset(
@@ -1195,6 +1264,14 @@ def main() -> None:
     ap.add_argument("--meso-time-span", default="all", choices=["all", "future"])
     ap.add_argument("--nan-options", default=SPATIAL, choices=list(NAN_OPTIONS),
                     help="how the missing values are filled (preprocessing.nan_options)")
+    ap.add_argument("--not-valid-options", default="none",
+                    choices=[str(o).lower() for o in NOT_VALID_OPTIONS],
+                    help="what is done with the cloudy pixels (preprocessing.not_valid_options); "
+                         "none = they stay in the images")
+    ap.add_argument("--cloud-prob-threshold", type=float, default=0.20,
+                    help="a pixel with a cloud probability above it is not valid (ens.cloud_prob_threshold)")
+    ap.add_argument("--cloud-prob-scale", type=float, default=100.0,
+                    help="full scale of the cloud channel (ens.cloud_prob_scale)")
     ap.add_argument("--workers", type=int, default=0, help="processi per il calcolo delle statistiche")
     ap.add_argument("--compute-cond-stats", action="store_true",
                     help="calcola (o ricalcola) cond_stats.json e termina")
@@ -1225,6 +1302,9 @@ def main() -> None:
         meso_agg=args.meso_agg,
         meso_time_span=args.meso_time_span,
         nan_options=args.nan_options,
+        not_valid_options=args.not_valid_options,
+        cloud_prob_threshold=args.cloud_prob_threshold,
+        cloud_prob_scale=args.cloud_prob_scale,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         stats_workers=args.workers,

@@ -32,6 +32,7 @@ from tqdm import tqdm
 
 from src.dataset.S2FlatDataset import locate_rows, make_dataloaders
 from src.dataset.dataset_info import dataset_identity, load_dataset_info
+from src.dataset.valid_mask import ensure_valid_mask, resize_valid
 from src.model.autoencoder_utils import (append_history_row, compute_batch_psnr,
                                          compute_ssim_torch, get_vae, load_checkpoint,
                                          reconstruction_loss_fn, resize_images,
@@ -63,13 +64,32 @@ def setup_dataloader(cfg):
     mano.
     """
     auto = cfg.autoencoder
+
+    # loss_pixels=valid: the loss needs the cloud-free mask of every image, which is not in
+    # the .npy files. It is read from the original cubes the first time and kept next to them.
+    masks = {"train": None, "val": None}
+    if auto.loss_pixels == "valid":
+        for name, npy in (("train", auto.train_npy), ("val", auto.val_npy)):
+            masks[name] = ensure_valid_mask(npy,
+                                            auto.manifest,
+                                            cfg.ens.cloud_prob_threshold,
+                                            cfg.ens.cloud_prob_scale,
+                                            workers=cfg.preprocessing.workers)
+        logger.info(f"[autoencoder] loss_pixels=valid: the loss counts only the pixels with "
+                    f"cloud probability < {cfg.ens.cloud_prob_threshold:g} "
+                    f"(masks {masks['train'].name}, {masks['val'].name})")
+
     loaders, composition = make_dataloaders(train_npy=auto.train_npy,
                                             val_npy=auto.val_npy,
                                             manifest=auto.manifest,
                                             batch_size=auto.batch_size,
                                             num_workers=auto.num_workers,
                                             prefetch_factor=auto.prefetch_factor,
-                                            persistent_workers=auto.persistent_workers)
+                                            persistent_workers=auto.persistent_workers,
+                                            train_mask_npy=masks["train"],
+                                            val_mask_npy=masks["val"])
+    for name, path in masks.items():
+        composition[name]["valid_mask"] = None if path is None else str(path)
 
     # Downsampling happens on the GPU (see resize_images): only shrinking is
     # allowed, upsampling would invent detail the data does not have.
@@ -83,6 +103,20 @@ def setup_dataloader(cfg):
     logger.info(f"[autoencoder] resolution: native {native[0]}x{native[1]} "
                 f"-> training at {auto.image_size}x{auto.image_size}")
     return loaders, composition, loaders["train"].dataset.n_channels
+
+
+def batch_valid(cfg,
+                batch,
+                device):
+    """
+    The cloud-free mask of a batch, (B, 1, size, size) at the training resolution (a resized
+    pixel is valid only if all the pixels it averages are), or None with loss_pixels=all:
+    None is what reconstruction_loss_fn and the MAE loss read as "every pixel counts".
+    """
+    if cfg.autoencoder.loss_pixels != "valid":
+        return None
+    return resize_valid(batch["valid"].to(device, non_blocking=True),
+                        cfg.autoencoder.image_size)
 
 
 # ================================= MODELLO =================================
@@ -331,7 +365,8 @@ def training_description(cfg,
             "amp": mae.amp,
             "early_stopping": early_stopping,
             "loss": ("MSE on the hidden patches" if mae.stage == "pretrain"
-                     else "MSE on every patch"),
+                     else "MSE on every patch") + loss_pixels_note(auto),
+            "loss_pixels": auto.loss_pixels,
         }
     return {
         "optimizer": {"name": type(optimizer).__name__,
@@ -343,8 +378,14 @@ def training_description(cfg,
                       "factor": auto.lr_scheduler_factor,
                       "patience": auto.lr_scheduler_patience},
         "early_stopping": early_stopping,
-        "loss": "MSE",
+        "loss": "MSE" + loss_pixels_note(auto),
+        "loss_pixels": auto.loss_pixels,
     }
+
+
+def loss_pixels_note(auto):
+    """What autoencoder.loss_pixels adds to the description of the loss."""
+    return " on the cloud-free pixels only" if auto.loss_pixels == "valid" else ""
 
 
 def monitored_name(cfg):
@@ -513,6 +554,11 @@ def evaluate_vae(cfg, rt, vae, dataloader, desc="Validation"):
     masked_loss: l'obiettivo del pretraining, a autoencoder.mae.mask_ratio, con una maschera
     che e' la stessa a ogni validazione (altrimenti il best.pt del pretrain sceglierebbe
     fra misure su maschere diverse).
+
+    loss e masked_loss seguono autoencoder.loss_pixels: con "valid" contano solo i pixel
+    senza nuvole (e' la loss del training, e `loss` sceglie il best.pt). mse, psnr e ssim
+    restano su tutti i pixel, cosi' due run con loss_pixels diverso si confrontano sullo
+    stesso numero. Ogni valore e' la media delle medie dei batch, pesate per le immagini.
     """
     data_range = cfg.autoencoder.data_range
     is_mae = cfg.autoencoder.type == "mae"
@@ -529,6 +575,7 @@ def evaluate_vae(cfg, rt, vae, dataloader, desc="Validation"):
     for batch in tqdm(dataloader, desc=desc, leave=False):
         imgs = resize_images(batch["tif"].to(rt.device, non_blocking=True),
                              cfg.autoencoder.image_size)
+        valid = batch_valid(cfg, batch, rt.device)
 
         if is_mae:
             with autocast_context(rt.device, amp):
@@ -536,7 +583,7 @@ def evaluate_vae(cfg, rt, vae, dataloader, desc="Validation"):
                 if mask_ratio > 0:
                     with torch.random.fork_rng(devices=[rt.device] if rt.device.type == "cuda" else []):
                         torch.manual_seed(0)
-                        masked_loss, _, _ = vae.mae(imgs, mask_ratio=mask_ratio)
+                        masked_loss, _, _ = vae.mae(imgs, mask_ratio=mask_ratio, valid=valid)
                 else:
                     masked_loss = torch.zeros((), device=rt.device)
             recon = recon.float()
@@ -545,13 +592,14 @@ def evaluate_vae(cfg, rt, vae, dataloader, desc="Validation"):
             # media della posterior, non un campione: i latenti di riferimento
             # devono essere deterministici (stessa scelta della fase 2)
             recon = vae.decode(vae.encode(imgs).latent_dist.mean).sample
-        loss = reconstruction_loss_fn(recon, imgs)
+        loss = reconstruction_loss_fn(recon, imgs, valid)
+        mse = loss if valid is None else reconstruction_loss_fn(recon, imgs)
 
         bs = imgs.size(0)
         n_samples += bs
         n_batches += 1
         running["loss"] += loss.item() * bs
-        running["mse"] += loss.item() * bs
+        running["mse"] += mse.item() * bs
         running["psnr"] += compute_batch_psnr(recon, imgs, data_range=data_range)
         running["ssim"] += compute_ssim_torch(recon, imgs, data_range=data_range).item()
 
@@ -617,7 +665,7 @@ def save_examples(rt,
     """
     <folder>/<band>.png for each band, see plots.save_band_grids: a column per example,
     rows ground truth, reconstruction, cloud probability and |error| / 2 (the error is on
-    every pixel, clouds included, as in the loss).
+    every pixel, clouds included, also with loss_pixels=valid, where the loss skips them).
     """
     if examples is None:
         return
@@ -790,6 +838,7 @@ def train_vae(cfg,
         for step, batch in enumerate(pbar):
             imgs = resize_images(batch["tif"].to(rt.device, non_blocking=True),
                                  auto.image_size)
+            valid = batch_valid(cfg, batch, rt.device)       # None = every pixel counts
             optimizer.zero_grad(set_to_none=True)
 
             if is_mae:
@@ -799,7 +848,8 @@ def train_vae(cfg,
                 with autocast_context(rt.device, auto.mae.amp):
                     loss, pred, _ = vae.mae(imgs,
                                             mask_ratio=mask_ratio,
-                                            loss_on_all_patches=loss_on_all_patches)
+                                            loss_on_all_patches=loss_on_all_patches,
+                                            valid=valid)
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"non-finite loss at epoch {epoch + 1}, step {step}")
                 # pred covers every patch, the visible ones too: the whole image the
@@ -816,7 +866,7 @@ def train_vae(cfg,
                 z = posterior.rsample() if hasattr(posterior, "rsample") else posterior.sample()
                 recon = vae.decode(z).sample
 
-                loss = reconstruction_loss_fn(recon, imgs)
+                loss = reconstruction_loss_fn(recon, imgs, valid)
                 loss.backward()
 
                 if auto.grad_clip_norm is not None and auto.grad_clip_norm > 0:
@@ -826,9 +876,12 @@ def train_vae(cfg,
             with torch.no_grad():
                 ssim_val = compute_ssim_torch(recon, imgs, data_range=data_range)
                 psnr_val = compute_batch_psnr(recon, imgs, data_range=data_range)
-                # VAE: the loss is the MSE. MAE: the loss is the objective of the stage
-                # (masked patches only in pretrain), the MSE is the one of the image
-                mse_val = reconstruction_loss_fn(recon, imgs) if is_mae else loss
+                # VAE: the loss is the MSE (on the cloud-free pixels only with
+                # loss_pixels=valid, then the MSE of the image is a different number).
+                # MAE: the loss is the objective of the stage (masked patches only in
+                # pretrain), the MSE is the one of the image
+                mse_val = (reconstruction_loss_fn(recon, imgs) if is_mae or valid is not None
+                           else loss)
 
             bs = imgs.size(0)
             n_samples += bs

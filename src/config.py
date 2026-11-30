@@ -8,7 +8,8 @@ from typing import Any, ClassVar, Optional, Union
 from omegaconf import DictConfig, OmegaConf
 from omegaconf.errors import OmegaConfBaseException
 
-from src.dataset.nan_fill import NAN_OPTIONS, nan_suffix
+from src.dataset.nan_fill import (NAN_OPTIONS, NOT_VALID_OPTIONS, check_not_valid_options,
+                                  nan_suffix, not_valid_suffix)
 from src.utils.autoencoder_runs import (MAE_KEYS, find_by_project, locate_run, read_run,
                                         run_autoencoder)
 
@@ -68,12 +69,60 @@ def _first_stage_down_ratio(first_stage: DictConfig) -> int:
     return 2 ** (len(first_stage.params.block_out_channels) - 1)
 
 
+def weather_flags(source: str) -> dict:
+    """{use_weather, use_static, use_frame_embedding} of the DiT for a diffusion.weather.source."""
+    if source not in WeatherCfg.FLAGS:
+        # validate_config reports it with the allowed values; here it must not stop the load
+        source = "ground_truth"
+    return dict(zip(WeatherCfg.FLAG_NAMES, WeatherCfg.FLAGS[source]))
+
+
+VANILLA_CFG = "sgm.modules.diffusionmodules.guiders.VanillaCFG"
+IDENTITY_GUIDER = "sgm.modules.diffusionmodules.guiders.IdentityGuider"
+
+
+def uses_guidance(source: str) -> bool:
+    """
+    Whether classifier-free guidance can do anything: without weather and DEM the conditional
+    and unconditional branches of the network are identical, so the guidance is the identity
+    and the second branch would only double the cost of the sampling.
+    """
+    flags = weather_flags(source)
+    return flags["use_weather"] or flags["use_static"]
+
+
+def use_identity_guider(cfg) -> None:
+    """
+    diffusion.weather.source without weather and DEM -> IdentityGuider in place of VanillaCFG
+    (the yaml files write the guider out in full, so it cannot be a derived default).
+    Another guider chosen by hand is left alone.
+    """
+    guider = cfg.diffusion.sampler_config.params.guider_config
+    if not uses_guidance(cfg.diffusion.weather.source) and guider.target == VANILLA_CFG:
+        print(f"[config] diffusion.weather.source={cfg.diffusion.weather.source}: no weather and no DEM, "
+              f"the guidance would be the identity -> guider {IDENTITY_GUIDER.rsplit('.', 1)[-1]}")
+        guider.target = IDENTITY_GUIDER
+
+
+def stats_suffix(stats_pixels: str) -> str:
+    """
+    Suffix of the preprocessed folder for preprocessing.stats_pixels: nothing for the default
+    (every pixel), "_valid" for the statistics of the cloud-free pixels only (n0_s0_valid,
+    or n0_s0_nant_valid with another nan_options). Another normalization is another
+    dataset, and the folder of the old one must not be overwritten.
+    """
+    return "" if stats_pixels == "all" else f"_{stats_pixels}"
+
+
 _RESOLVERS = {
     "tuple": lambda *args: tuple(args),                 # accelerate.optimizer.params.betas
     "floordiv": lambda a, b: a // b,
     "sub": lambda a, b: a - b,                          # condition.n_context
     "nan_suffix": nan_suffix,                           # preprocessing.name
+    "stats_suffix": stats_suffix,                       # preprocessing.name
+    "not_valid_suffix": not_valid_suffix,               # preprocessing.name
     "first_stage_down_ratio": _first_stage_down_ratio,
+    "weather_flag": lambda flag, source: weather_flags(source)[flag],   # DiTParams.use_*
 }
 for _name, _fn in _RESOLVERS.items():
     if not OmegaConf.has_resolver(_name):
@@ -146,10 +195,11 @@ class PathsCfg:
 class PreprocessingCfg:
     # Folder under data/preprocessed/. The default encodes limit and seed
     # (n0 = all the cubes) and, when nan_options is not the default, a suffix
-    # (n0_s0_temporal); give it a name of your own when changing other
+    # (n0_s0_nant); give it a name of your own when changing other
     # parameters. The preprocessing refuses to overwrite a folder that already
     # holds a dataset unless --overwrite is passed.
-    name: str = "n${.limit}_s${.seed}${nan_suffix:${.nan_options}}"
+    name: str = ("n${.limit}_s${.seed}${nan_suffix:${.nan_options}}${stats_suffix:${.stats_pixels}}"
+                 "${not_valid_suffix:${.not_valid_options}}")
     raw_dir: str = "${paths.raw_dir}"                   # derived
 
     # Cube selection. 0 = all the cubes in raw_dir. Otherwise `limit` cubes
@@ -185,9 +235,36 @@ class PreprocessingCfg:
     #             (never across the context / target boundary), else the spatial mean,
     #             else 0 after the normalization. No cube is dropped for an empty image.
     nan_options: str = "spatial"
+    # What to do with the NOT VALID pixels of highresdynamic: those with a cloud probability above
+    # ens.cloud_prob_threshold (ens.cloud_prob_scale is the full scale of the channel: the ENS rule,
+    # read from the cloud channel of the original .npz). Same options as nan_options, applied to the
+    # cloudy pixels as if they were missing, in the preprocessing AND in the dataloader of the
+    # training and the test splits:
+    #   null      (default) the cloudy pixels stay in the images, as they always did
+    #   spatial   mean of the valid pixels in the 3x3 neighbourhood
+    #   temporal  mean of the same pixel at the adjacent instants (t+-1, then t+-2, never across the
+    #             context / target boundary), then the 3x3 mean
+    # Independent of nan_options (the real NaN): the cloudy pixels are filled first, from valid
+    # neighbours only, then the NaN. A cloudy pixel nobody can fill (e.g. an entirely cloudy image with
+    # spatial) keeps its value: no cube is dropped. The normalization statistics and the choice of the
+    # instants to keep (drop_threshold...) do not change: use stats_pixels=valid to keep the clouds out
+    # of the quantiles too. The folder gets the suffix _nvs / _nvt.
+    not_valid_options: Optional[str] = None
     # first instants of every cube read as context (derived); with nan_options=temporal
     # the target starts here and an instant never uses one of the other segment
     n_context: int = "${sub:${data.params.T},${data.params.noise_image_num}}"
+
+    # Which pixels the normalization statistics are computed on: the 5% / 95% quantiles of
+    # every band, that set lo / hi of the min-max scaling to [-1, 1] (stats.json), read by
+    # both phases and by the ENS evaluation:
+    #   all    every finite pixel, clouds included (the historical behaviour)
+    #   valid  only the cloud-free pixels, with the ENS rule: a pixel is valid if its cloud
+    #          probability is below ens.cloud_prob_threshold (ens.cloud_prob_scale is the
+    #          full scale of the channel). Clouds are bright: without them q95 drops and
+    #          hi can come back to 1, so the scaling is no longer stretched by them.
+    # The statistics change, so the folder gets the suffix _valid (see stats_suffix).
+    stats_pixels: str = "all"
+    STATS_PIXELS: ClassVar[tuple[str, ...]] = ("all", "valid")
 
     # Quality filters (see the docstring of preprocessing.py)
     drop_threshold: float = 0.5                         # max fraction of missing values in a kept frame
@@ -341,6 +418,19 @@ class AutoencoderCfg:
     # least once before the run gives up.
     early_stopping_patience: int = 15
     early_stopping_min_delta: float = 0.0
+
+    # Which pixels the reconstruction loss is computed on (vae and mae, training and the
+    # validation `loss` that picks best.pt):
+    #   all    every pixel, clouds included (the historical behaviour)
+    #   valid  only the cloud-free pixels, with the ENS rule (ens.cloud_prob_threshold /
+    #          ens.cloud_prob_scale): the squared error is averaged over the valid pixels
+    #          of the batch, every band. The cloud probability is not in the .npy files, so
+    #          the first run builds <split>_T<T>_valid_thr<threshold>.npy next to them from
+    #          the original .npz (valid_mask.py). Resized training (data.params.resize): a
+    #          pixel is valid only if all the pixels it averages are. `mse`, psnr and ssim
+    #          stay on every pixel, whatever this says.
+    loss_pixels: str = "all"
+    LOSS_PIXELS: ClassVar[tuple[str, ...]] = ("all", "valid")
 
     # Escursione dei valori in ingresso, che il preprocessing normalizza in
     # [-1, 1]: serve a PSNR e SSIM.
@@ -538,6 +628,13 @@ class DiTParams:
     climate_channel: int = "${data.params.meso_channels}"
     # highresstatic ha 1 banda
     static_channel: int = 1
+
+    # derivati da diffusion.weather.source (ablazione del conditioning, vedi WeatherCfg):
+    # quali input arrivano alla rete. Sono proprieta' della rete, quindi il training e
+    # l'inferenza (che la ricostruisce dal config del run) non possono discordare.
+    use_weather: bool = "${weather_flag:use_weather,${diffusion.weather.source}}"
+    use_static: bool = "${weather_flag:use_static,${diffusion.weather.source}}"
+    use_frame_embedding: bool = "${weather_flag:use_frame_embedding,${diffusion.weather.source}}"
 
     # MODIFICA 2: come l'embedding di sigma viene replicato sui 30 istanti.
     # 'repeat' = comportamento storico (t.repeat -> ordine b veloce, NON
@@ -749,7 +846,8 @@ class GuiderParams:
 
 @dataclass
 class GuiderCfg:
-    # CFG guider
+    # CFG guider. With diffusion.weather.source = no_external_conditioning / no_conditioning
+    # (no weather, no DEM) VanillaCFG is replaced by IdentityGuider (use_identity_guider)
     target: str = "sgm.modules.diffusionmodules.guiders.VanillaCFG"
     params: GuiderParams = field(default_factory=GuiderParams)
 
@@ -793,6 +891,16 @@ class WeatherCfg:
     # (load_condition_predictor checks it and stops otherwise). The EarthNet splits
     # with other windows than 10 -> 20 frames (extreme, seasonal with long_window)
     # are not supported: the predictor forecasts 20 frames from 10.
+    #
+    # Ablations of the conditioning. They change the NETWORK (DiTParams.use_*, derived from
+    # this source), not only the data: train and test see the same architecture because the
+    # inference scripts rebuild it from the config of the run. No Condition Predictor is loaded.
+    #   "no_meteo":                 no weather; DEM and frame embedding kept
+    #   "no_external_conditioning": no weather, no DEM; only the frame embedding kept
+    #   "no_conditioning":          no weather, no DEM, no frame embedding (c = sigma embedding)
+    # "Frame embedding" = the sinusoidal PE of ClimateEmbedder that goes into the adaLN. The PE
+    # of the backbone (input_pos_encoder, temporal attention: temporal_module_kwargs.
+    # temporal_position_encoding) is part of the architecture and stays in every mode.
     source: str = "ground_truth"
     # The predictor used with source="condition": a best.pt, or "latest" = the best.pt
     # of the most recent completed condition run that fits this dataset and weather.
@@ -801,7 +909,19 @@ class WeatherCfg:
     # the config saved in the run says which Mamba it was trained or evaluated with.
     condition_path: Optional[str] = None
 
-    SOURCES: ClassVar[tuple[str, ...]] = ("ground_truth", "condition")
+    SOURCES: ClassVar[tuple[str, ...]] = ("ground_truth", "condition", "no_meteo",
+                                          "no_external_conditioning", "no_conditioning")
+    # same network, different data: the source can be changed at inference (--weather-source)
+    DATA_SOURCES: ClassVar[tuple[str, ...]] = ("ground_truth", "condition")
+    # source -> (use_weather, use_static, use_frame_embedding) of the DiT
+    FLAGS: ClassVar[dict] = {
+        "ground_truth":             (True, True, True),
+        "condition":                (True, True, True),
+        "no_meteo":                 (False, True, True),
+        "no_external_conditioning": (False, False, True),
+        "no_conditioning":          (False, False, False),
+    }
+    FLAG_NAMES: ClassVar[tuple[str, ...]] = ("use_weather", "use_static", "use_frame_embedding")
 
 
 @dataclass
@@ -936,6 +1056,11 @@ class DataParams:
     meso_time_span: str = "all"
     # how the missing values are filled (derived from the preprocessing)
     nan_options: str = "${preprocessing.nan_options}"
+    # what is done with the not valid (cloudy) pixels, and the rule that tells them: derived from the
+    # preprocessing and the ENS, they must be those of the dataset the images were preprocessed with
+    not_valid_options: Optional[str] = "${preprocessing.not_valid_options}"
+    cloud_prob_threshold: float = "${ens.cloud_prob_threshold}"
+    cloud_prob_scale: float = "${ens.cloud_prob_scale}"
 
     # dataloader
     batch_size: int = 8
@@ -1554,6 +1679,16 @@ def validate_config(cfg: TrainCfg) -> None:
     data = cfg.data.params
     dit = cfg.diffusion.network_config.params
     first_stage = cfg.diffusion.first_stage_config
+    if cfg.diffusion.weather.source in WeatherCfg.FLAGS:       # otherwise reported below
+        use_identity_guider(cfg)
+
+    # preprocessing.not_valid_options: null, or the strings None / null of a hand-written yaml or
+    # --set, are all "no option"; the config keeps the real None
+    try:
+        cfg.preprocessing.not_valid_options = check_not_valid_options(cfg.preprocessing.not_valid_options)
+    except ValueError:
+        errors.append(f"preprocessing.not_valid_options={cfg.preprocessing.not_valid_options!r} "
+                      f"non ammesso, valori possibili: {NOT_VALID_OPTIONS}")
 
     choices = {
         "accelerate.mixed_precision": ("no", "fp16", "bf16"),
@@ -1572,6 +1707,8 @@ def validate_config(cfg: TrainCfg) -> None:
         _CONDITION_MODEL_KEY: tuple(CONDITION_MODEL_SCHEMAS),
         "condition.meso_agg": ConditionCfg.MESO_AGGS,
         "preprocessing.nan_options": NAN_OPTIONS,
+        "preprocessing.stats_pixels": PreprocessingCfg.STATS_PIXELS,
+        "autoencoder.loss_pixels": AutoencoderCfg.LOSS_PIXELS,
     }
     if cfg.condition.model.name == "S_Mamba":
         choices["condition.model.params.activation"] = ("gelu", "relu")
@@ -1589,6 +1726,9 @@ def validate_config(cfg: TrainCfg) -> None:
         "diffusion.network_config.params.noise_image_num": data.noise_image_num,
         "diffusion.network_config.params.image_time_length": data.T,
         "diffusion.network_config.params.climate_channel": data.meso_channels,
+        **{f"diffusion.network_config.params.{name}": flag for name, flag in
+           zip(WeatherCfg.FLAG_NAMES, WeatherCfg.FLAGS.get(cfg.diffusion.weather.source, (None,) * 3))
+           if flag is not None},
         "diffusion.loss_fn_config.params.noise_image_num": data.noise_image_num,
         "diffusion.first_stage_config.params.in_channels": data.n_channels,
         "autoencoder.image_size": data.resize,
@@ -1596,6 +1736,9 @@ def validate_config(cfg: TrainCfg) -> None:
         "preprocessing.n_bands": data.n_channels,
         "preprocessing.n_context": data.T - data.noise_image_num,
         "data.params.nan_options": cfg.preprocessing.nan_options,
+        "data.params.not_valid_options": cfg.preprocessing.not_valid_options,
+        "data.params.cloud_prob_threshold": cfg.ens.cloud_prob_threshold,
+        "data.params.cloud_prob_scale": cfg.ens.cloud_prob_scale,
         "condition.nan_options": cfg.preprocessing.nan_options,
         # the condition predictor reads the weather of the same frames and cells as the DiT
         "condition.T": data.T,
