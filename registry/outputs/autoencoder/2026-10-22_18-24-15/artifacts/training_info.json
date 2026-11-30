@@ -1,0 +1,241 @@
+{
+  "run": {
+    "phase": "autoencoder",
+    "project_name": "autoencoder_debug",
+    "run_id": "2026-10-22_18-24-15",
+    "status": "completed",
+    "error": null,
+    "started_at": "2026-10-22T18:24:15",
+    "ended_at": "2026-10-22T20:24:16",
+    "last_update": "2026-10-22T20:24:16",
+    "seed": 42,
+    "hostname": "DESKTOP-D9MLI5R",
+    "platform": "Windows-10-10.0.26200-SP0",
+    "python": "3.10.22",
+    "torch": "2.8.0+cu128",
+    "cuda": "12.8",
+    "cudnn": 91002,
+    "gpus": [
+      {
+        "name": "NVIDIA GeForce RTX 5080",
+        "memory_gb": 15.92
+      }
+    ],
+    "command": "C:\\Users\\Nesya\\Documents\\REEP_robust_and_efficient_earth_predictor\\src\\scripts\\run_autoencoder_train.py --cfgdir configuration_small.yaml",
+    "git_commit": "054ffb3ea7477ecc1fee1032d56df1f3add0f2b5",
+    "git_dirty": false
+  },
+  "dataset": {
+    "identity": {
+      "name": "n10000_s0",
+      "id": "e587f7eeed83"
+    },
+    "dataset_json": "data/preprocessed/n10000_s0/dataset.json",
+    "selection": {
+      "n_cubes_on_disk": 23904,
+      "limit": 10000,
+      "limit_after_drop": true,
+      "n_candidates_checked": 19339,
+      "n_candidates_dropped": 6742,
+      "n_selected": 10000
+    },
+    "train_npy": "data/preprocessed/n10000_s0/train_T10.npy",
+    "val_npy": "data/preprocessed/n10000_s0/val_T10.npy",
+    "manifest": "data/preprocessed/n10000_s0/manifest.json",
+    "stats_json": "data/preprocessed/n10000_s0/stats.json",
+    "normalization": "per-band quantile scaling to [-1, 1] (see stats_json)",
+    "T": 10,
+    "n_channels": 4,
+    "native_resolution": [
+      128,
+      128
+    ],
+    "training_resolution": [
+      64,
+      64
+    ],
+    "resize_method": "area interpolation on GPU",
+    "splits": {
+      "train": {
+        "n_images": 90104,
+        "n_cubes": 9016,
+        "n_locations": 74,
+        "source": "data/preprocessed/n10000_s0/train_T10.npy"
+      },
+      "val": {
+        "n_images": 9837,
+        "n_cubes": 984,
+        "n_locations": 8,
+        "source": "data/preprocessed/n10000_s0/val_T10.npy"
+      }
+    },
+    "batches_per_epoch": {
+      "train": 2815,
+      "val": 308
+    }
+  },
+  "model": {
+    "class": "AutoencoderKL",
+    "architecture": {
+      "in_channels": 4,
+      "latent_channels": 4,
+      "block_out_channels": [
+        64,
+        128,
+        256
+      ],
+      "layers_per_block": 2,
+      "norm_num_groups": 32,
+      "down_ratio": 4
+    },
+    "parameters": {
+      "total": 13860648,
+      "trainable": 13860648
+    },
+    "input_shape": [
+      4,
+      64,
+      64
+    ],
+    "latent_shape": [
+      4,
+      16,
+      16
+    ],
+    "compression_ratio": 16.0
+  },
+  "training": {
+    "epochs_planned": 100,
+    "epochs_completed": 41,
+    "start_epoch": 0,
+    "resumed_from": null,
+    "global_step": 115415,
+    "batch_size": 32,
+    "optimizer": {
+      "name": "AdamW",
+      "lr": 0.001,
+      "weight_decay": 0.0001,
+      "grad_clip_norm": 1.0
+    },
+    "scheduler": {
+      "name": "ReduceLROnPlateau",
+      "monitor": "val_loss",
+      "factor": 0.5,
+      "patience": 5
+    },
+    "lr_final": 0.00025,
+    "lr_reductions": [
+      {
+        "epoch": 32,
+        "lr": 0.0005
+      },
+      {
+        "epoch": 38,
+        "lr": 0.00025
+      }
+    ],
+    "early_stopping": {
+      "enabled": true,
+      "monitor": "val_loss",
+      "patience": 15,
+      "min_delta": 0.0,
+      "epochs_without_improvement": 15,
+      "triggered": true,
+      "stopped_at_epoch": 41
+    },
+    "loss": "MSE"
+  },
+  "metrics": {
+    "selection_criterion": "val_loss",
+    "train_last": {
+      "loss": 0.0007811807511832571,
+      "mse": 0.0007811807511832571,
+      "psnr": 37.13030366526696,
+      "ssim": 0.9487205017523486
+    },
+    "val_last": {
+      "loss": 0.0012068590355380068,
+      "mse": 0.0012068590355380068,
+      "psnr": 35.375647313974504,
+      "ssim": 0.9294971521798666
+    },
+    "val_best": {
+      "epoch": 26,
+      "loss": 0.0011868258205334195,
+      "mse": 0.0011868258205334195,
+      "psnr": 35.42410723417665,
+      "ssim": 0.9302602526429412
+    }
+  },
+  "scale_factor": {
+    "value": 0.06802031083752004,
+    "shift_factor": 7.220651175912979,
+    "latent_mean": 7.220651175912979,
+    "latent_std": 14.70149118237195,
+    "per_channel": {
+      "mean": [
+        9.026791596596814,
+        10.736491295226852,
+        1.771719544842963,
+        7.3476022669852865
+      ],
+      "std": [
+        14.403744653300471,
+        18.54842633805726,
+        9.897883146716856,
+        13.02785684739268
+      ]
+    },
+    "n_images": 1600,
+    "weights": "best (epoch 26)"
+  },
+  "compute": {
+    "encoder_gflops": 4.944068608,
+    "decoder_gflops": 10.022821888,
+    "forward_gflops": 14.966890496,
+    "train_step_gflops_estimate": 44.900671488,
+    "wall_time_s": 7200.588602781296,
+    "train_time_s": 6860.639771461487,
+    "validation_time_s": 302.71686124801636,
+    "mean_epoch_train_time_s": 167.3326773527192,
+    "mean_train_images_per_s": 538.3524599214234,
+    "gpu_hours": 2.000163500772582,
+    "peak_gpu_memory_allocated_gb": 2.6109275817871094,
+    "peak_gpu_memory_reserved_gb": 3.033203125
+  },
+  "checkpoints": {
+    "saved_to_disk": true,
+    "dir": "registry\\outputs\\autoencoder\\2026-10-22_18-24-15\\checkpoints",
+    "best": {
+      "file": "best.pt",
+      "path": "registry\\outputs\\autoencoder\\2026-10-22_18-24-15\\checkpoints\\best.pt",
+      "epoch": 26,
+      "criterion": "val_loss",
+      "value": 0.0011868258205334195
+    },
+    "saved": [
+      {
+        "file": "best.pt",
+        "epoch": 26,
+        "size_mb": 158.82,
+        "val_loss": 0.0011868258205334195,
+        "scale_factor": 0.06802031083752004,
+        "shift_factor": 7.220651175912979
+      },
+      {
+        "file": "last.pt",
+        "epoch": 41,
+        "size_mb": 158.82,
+        "val_loss": 0.0012068590355380068
+      }
+    ]
+  },
+  "outputs": {
+    "root": "registry\\outputs\\autoencoder\\2026-10-22_18-24-15",
+    "config": "registry\\outputs\\autoencoder\\2026-10-22_18-24-15\\artifacts\\config.json",
+    "history": "registry\\outputs\\autoencoder\\2026-10-22_18-24-15\\artifacts\\history.csv",
+    "log": "registry\\outputs\\autoencoder\\2026-10-22_18-24-15\\artifacts\\train.log",
+    "curves": "registry\\outputs\\autoencoder\\2026-10-22_18-24-15\\results\\curves",
+    "reconstructions": "registry\\outputs\\autoencoder\\2026-10-22_18-24-15\\results\\reconstructions"
+  }
+}

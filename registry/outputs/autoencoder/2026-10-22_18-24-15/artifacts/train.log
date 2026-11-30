@@ -1,0 +1,86 @@
+2026-10-22 18:24:15,006 - INFO - src.training.runtime - Log del run in C:\Users\Nesya\Documents\REEP_robust_and_efficient_earth_predictor\registry\outputs\autoencoder\2026-10-22_18-24-15\artifacts\train.log
+2026-10-22 18:24:15,010 - INFO - src.training.runtime - [autoencoder] device=cuda | seed=42 | latent_channels=4 | block_out_channels=[64, 128, 256]
+2026-10-22 18:24:15,087 - INFO - stdout - Train: 90104 immagini (128, 128), 4 bande, 2815 batch
+2026-10-22 18:24:15,087 - INFO - stdout - Val  : 9837 immagini, 308 batch
+2026-10-22 18:24:15,088 - INFO - src.training.train_autoencoder - [autoencoder] resolution: native 128x128 -> training at 64x64
+2026-10-22 18:24:15,233 - INFO - src.training.train_autoencoder - [autoencoder] AutoencoderKL: 13.9M parametri, latent_channels=4, down_ratio=4
+2026-10-22 18:24:15,235 - INFO - src.training.train_autoencoder - [autoencoder] outputs del run in C:\Users\Nesya\Documents\REEP_robust_and_efficient_earth_predictor\registry\outputs\autoencoder\2026-10-22_18-24-15
+2026-10-22 18:24:15,766 - INFO - src.training.train_autoencoder - [autoencoder] dataset n10000_s0 (id e587f7eeed83)
+2026-10-22 18:24:15,766 - INFO - src.training.train_autoencoder - [autoencoder] 13.86M parametri, 14.97 GFLOPs/immagine (forward, 64x64)
+2026-10-22 18:27:37,384 - INFO - src.training.train_autoencoder - [autoencoder] epoca 1/100 | TRAIN loss=0.008766 mse=0.008766 psnr=27.7872 ssim=0.8021 | VAL loss=0.003939 mse=0.003939 psnr=30.2158 ssim=0.8345 | 172s train, 30s val
+2026-10-22 18:27:37,398 - INFO - src.training.train_autoencoder - [autoencoder] nuovo BEST su loss: 0.003939 (epoca 1)
+2026-10-22 18:30:31,007 - INFO - src.training.train_autoencoder - [autoencoder] epoca 2/100 | TRAIN loss=0.002899 mse=0.002899 psnr=31.4765 ssim=0.8738 | VAL loss=0.003346 mse=0.003346 psnr=30.9136 ssim=0.8594 | 166s train, 7s val
+2026-10-22 18:30:31,030 - INFO - src.training.train_autoencoder - [autoencoder] nuovo BEST su loss: 0.003346 (epoca 2)
+2026-10-22 18:33:24,377 - INFO - src.training.train_autoencoder - [autoencoder] epoca 3/100 | TRAIN loss=0.002541 mse=0.002541 psnr=32.0607 ssim=0.8832 | VAL loss=0.002938 mse=0.002938 psnr=31.4875 ssim=0.8621 | 166s train, 7s val
+2026-10-22 18:33:24,393 - INFO - src.training.train_autoencoder - [autoencoder] nuovo BEST su loss: 0.002938 (epoca 3)
+2026-10-22 18:36:17,798 - INFO - src.training.train_autoencoder - [autoencoder] epoca 4/100 | TRAIN loss=0.002231 mse=0.002231 psnr=32.6121 ssim=0.8915 | VAL loss=0.002095 mse=0.002095 psnr=32.9518 ssim=0.8934 | 166s train, 7s val
+2026-10-22 18:36:17,811 - INFO - src.training.train_autoencoder - [autoencoder] nuovo BEST su loss: 0.002095 (epoca 4)
+2026-10-22 18:39:11,509 - INFO - src.training.train_autoencoder - [autoencoder] epoca 5/100 | TRAIN loss=0.001735 mse=0.001735 psnr=33.7168 ssim=0.9121 | VAL loss=0.001787 mse=0.001787 psnr=33.6380 ssim=0.9032 | 166s train, 7s val
+2026-10-22 18:39:11,527 - INFO - src.training.train_autoencoder - [autoencoder] nuovo BEST su loss: 0.001787 (epoca 5)
+2026-10-22 18:42:07,051 - INFO - src.training.train_autoencoder - [autoencoder] epoca 6/100 | TRAIN loss=0.001794 mse=0.001794 psnr=33.8053 ssim=0.9129 | VAL loss=0.001827 mse=0.001827 psnr=33.5392 ssim=0.9022 | 167s train, 7s val
+2026-10-22 18:45:00,413 - INFO - src.training.train_autoencoder - [autoencoder] epoca 7/100 | TRAIN loss=0.001509 mse=0.001509 psnr=34.3041 ssim=0.9182 | VAL loss=0.001784 mse=0.001784 psnr=33.6318 ssim=0.9051 | 166s train, 7s val
+2026-10-22 18:45:00,427 - INFO - src.training.train_autoencoder - [autoencoder] nuovo BEST su loss: 0.001784 (epoca 7)
+2026-10-22 18:47:54,233 - INFO - src.training.train_autoencoder - [autoencoder] epoca 8/100 | TRAIN loss=0.001451 mse=0.001451 psnr=34.4564 ssim=0.9200 | VAL loss=0.001862 mse=0.001862 psnr=33.4380 ssim=0.9055 | 166s train, 7s val
+2026-10-22 18:50:48,133 - INFO - src.training.train_autoencoder - [autoencoder] epoca 9/100 | TRAIN loss=0.001445 mse=0.001445 psnr=34.5145 ssim=0.9207 | VAL loss=0.001649 mse=0.001649 psnr=33.9919 ssim=0.9082 | 167s train, 7s val
+2026-10-22 18:50:48,150 - INFO - src.training.train_autoencoder - [autoencoder] nuovo BEST su loss: 0.001649 (epoca 9)
+2026-10-22 18:53:42,171 - INFO - src.training.train_autoencoder - [autoencoder] epoca 10/100 | TRAIN loss=0.001355 mse=0.001355 psnr=34.7603 ssim=0.9228 | VAL loss=0.001622 mse=0.001622 psnr=34.0598 ssim=0.9101 | 167s train, 7s val
+2026-10-22 18:53:42,190 - INFO - src.training.train_autoencoder - [autoencoder] nuovo BEST su loss: 0.001622 (epoca 10)
+2026-10-22 18:56:38,300 - INFO - src.training.train_autoencoder - [autoencoder] epoca 11/100 | TRAIN loss=0.001354 mse=0.001354 psnr=34.7655 ssim=0.9232 | VAL loss=0.001630 mse=0.001630 psnr=34.0335 ssim=0.9092 | 167s train, 7s val
+2026-10-22 18:59:32,590 - INFO - src.training.train_autoencoder - [autoencoder] epoca 12/100 | TRAIN loss=0.001216 mse=0.001216 psnr=35.2332 ssim=0.9297 | VAL loss=0.001280 mse=0.001280 psnr=35.0844 ssim=0.9263 | 167s train, 7s val
+2026-10-22 18:59:32,605 - INFO - src.training.train_autoencoder - [autoencoder] nuovo BEST su loss: 0.001280 (epoca 12)
+2026-10-22 19:02:26,892 - INFO - src.training.train_autoencoder - [autoencoder] epoca 13/100 | TRAIN loss=0.001069 mse=0.001069 psnr=35.7845 ssim=0.9376 | VAL loss=0.001394 mse=0.001394 psnr=34.7031 ssim=0.9256 | 167s train, 7s val
+2026-10-22 19:05:21,707 - INFO - src.training.train_autoencoder - [autoencoder] epoca 14/100 | TRAIN loss=0.001756 mse=0.001756 psnr=34.7426 ssim=0.9246 | VAL loss=0.001377 mse=0.001377 psnr=34.7636 ssim=0.9223 | 168s train, 7s val
+2026-10-22 19:08:16,153 - INFO - src.training.train_autoencoder - [autoencoder] epoca 15/100 | TRAIN loss=0.001103 mse=0.001103 psnr=35.6611 ssim=0.9363 | VAL loss=0.001284 mse=0.001284 psnr=35.0710 ssim=0.9266 | 167s train, 7s val
+2026-10-22 19:11:12,277 - INFO - src.training.train_autoencoder - [autoencoder] epoca 16/100 | TRAIN loss=0.001029 mse=0.001029 psnr=35.9432 ssim=0.9390 | VAL loss=0.001346 mse=0.001346 psnr=34.8485 ssim=0.9257 | 167s train, 7s val
+2026-10-22 19:14:06,729 - INFO - src.training.train_autoencoder - [autoencoder] epoca 17/100 | TRAIN loss=0.001392 mse=0.001392 psnr=35.4027 ssim=0.9331 | VAL loss=0.001485 mse=0.001485 psnr=34.4199 ssim=0.9202 | 167s train, 7s val
+2026-10-22 19:17:00,975 - INFO - src.training.train_autoencoder - [autoencoder] epoca 18/100 | TRAIN loss=0.001047 mse=0.001047 psnr=35.8679 ssim=0.9380 | VAL loss=0.001259 mse=0.001259 psnr=35.1515 ssim=0.9268 | 167s train, 7s val
+2026-10-22 19:17:00,992 - INFO - src.training.train_autoencoder - [autoencoder] nuovo BEST su loss: 0.001259 (epoca 18)
+2026-10-22 19:19:54,789 - INFO - src.training.train_autoencoder - [autoencoder] epoca 19/100 | TRAIN loss=0.000999 mse=0.000999 psnr=36.0694 ssim=0.9401 | VAL loss=0.001224 mse=0.001224 psnr=35.2810 ssim=0.9286 | 166s train, 7s val
+2026-10-22 19:19:54,808 - INFO - src.training.train_autoencoder - [autoencoder] nuovo BEST su loss: 0.001224 (epoca 19)
+2026-10-22 19:22:48,828 - INFO - src.training.train_autoencoder - [autoencoder] epoca 20/100 | TRAIN loss=0.000991 mse=0.000991 psnr=36.1097 ssim=0.9405 | VAL loss=0.001274 mse=0.001274 psnr=35.0906 ssim=0.9293 | 166s train, 7s val
+2026-10-22 19:25:46,087 - INFO - src.training.train_autoencoder - [autoencoder] epoca 21/100 | TRAIN loss=0.000984 mse=0.000984 psnr=36.1603 ssim=0.9410 | VAL loss=0.001473 mse=0.001473 psnr=34.4434 ssim=0.9216 | 168s train, 7s val
+2026-10-22 19:28:40,470 - INFO - src.training.train_autoencoder - [autoencoder] epoca 22/100 | TRAIN loss=0.000956 mse=0.000956 psnr=36.2626 ssim=0.9417 | VAL loss=0.001599 mse=0.001599 psnr=34.0900 ssim=0.9191 | 167s train, 7s val
+2026-10-22 19:31:33,664 - INFO - src.training.train_autoencoder - [autoencoder] epoca 23/100 | TRAIN loss=0.000962 mse=0.000962 psnr=36.2433 ssim=0.9417 | VAL loss=0.001204 mse=0.001204 psnr=35.3555 ssim=0.9301 | 166s train, 7s val
+2026-10-22 19:31:33,680 - INFO - src.training.train_autoencoder - [autoencoder] nuovo BEST su loss: 0.001204 (epoca 23)
+2026-10-22 19:34:27,407 - INFO - src.training.train_autoencoder - [autoencoder] epoca 24/100 | TRAIN loss=0.000939 mse=0.000939 psnr=36.3438 ssim=0.9425 | VAL loss=0.001245 mse=0.001245 psnr=35.2076 ssim=0.9293 | 166s train, 7s val
+2026-10-22 19:37:21,058 - INFO - src.training.train_autoencoder - [autoencoder] epoca 25/100 | TRAIN loss=0.001007 mse=0.001007 psnr=36.2158 ssim=0.9411 | VAL loss=0.001224 mse=0.001224 psnr=35.2834 ssim=0.9292 | 166s train, 7s val
+2026-10-22 19:40:16,579 - INFO - src.training.train_autoencoder - [autoencoder] epoca 26/100 | TRAIN loss=0.000940 mse=0.000940 psnr=36.3611 ssim=0.9427 | VAL loss=0.001187 mse=0.001187 psnr=35.4241 ssim=0.9303 | 166s train, 7s val
+2026-10-22 19:40:16,596 - INFO - src.training.train_autoencoder - [autoencoder] nuovo BEST su loss: 0.001187 (epoca 26)
+2026-10-22 19:43:12,357 - INFO - src.training.train_autoencoder - [autoencoder] epoca 27/100 | TRAIN loss=0.000918 mse=0.000918 psnr=36.4377 ssim=0.9433 | VAL loss=0.001292 mse=0.001292 psnr=35.0430 ssim=0.9266 | 168s train, 7s val
+2026-10-22 19:46:07,475 - INFO - src.training.train_autoencoder - [autoencoder] epoca 28/100 | TRAIN loss=0.000915 mse=0.000915 psnr=36.4577 ssim=0.9435 | VAL loss=0.001209 mse=0.001209 psnr=35.3430 ssim=0.9300 | 168s train, 7s val
+2026-10-22 19:49:01,450 - INFO - src.training.train_autoencoder - [autoencoder] epoca 29/100 | TRAIN loss=0.000899 mse=0.000899 psnr=36.5262 ssim=0.9441 | VAL loss=0.001198 mse=0.001198 psnr=35.3814 ssim=0.9301 | 167s train, 7s val
+2026-10-22 19:51:56,792 - INFO - src.training.train_autoencoder - [autoencoder] epoca 30/100 | TRAIN loss=0.000893 mse=0.000893 psnr=36.5559 ssim=0.9444 | VAL loss=0.001198 mse=0.001198 psnr=35.3918 ssim=0.9300 | 168s train, 7s val
+2026-10-22 19:54:53,831 - INFO - src.training.train_autoencoder - [autoencoder] epoca 31/100 | TRAIN loss=0.000889 mse=0.000889 psnr=36.5733 ssim=0.9446 | VAL loss=0.001209 mse=0.001209 psnr=35.3484 ssim=0.9288 | 168s train, 7s val
+2026-10-22 19:57:49,157 - INFO - src.training.train_autoencoder - [autoencoder] lr ridotto: 1.00e-03 -> 5.00e-04
+2026-10-22 19:57:49,157 - INFO - src.training.train_autoencoder - [autoencoder] epoca 32/100 | TRAIN loss=0.000876 mse=0.000876 psnr=36.6367 ssim=0.9451 | VAL loss=0.001232 mse=0.001232 psnr=35.2767 ssim=0.9290 | 168s train, 7s val
+2026-10-22 20:00:44,783 - INFO - src.training.train_autoencoder - [autoencoder] epoca 33/100 | TRAIN loss=0.000829 mse=0.000829 psnr=36.8716 ssim=0.9467 | VAL loss=0.001194 mse=0.001194 psnr=35.4147 ssim=0.9298 | 168s train, 7s val
+2026-10-22 20:03:40,610 - INFO - src.training.train_autoencoder - [autoencoder] epoca 34/100 | TRAIN loss=0.000826 mse=0.000826 psnr=36.8863 ssim=0.9469 | VAL loss=0.001197 mse=0.001197 psnr=35.4082 ssim=0.9297 | 168s train, 7s val
+2026-10-22 20:06:35,928 - INFO - src.training.train_autoencoder - [autoencoder] epoca 35/100 | TRAIN loss=0.000823 mse=0.000823 psnr=36.9077 ssim=0.9471 | VAL loss=0.001205 mse=0.001205 psnr=35.3731 ssim=0.9295 | 168s train, 7s val
+2026-10-22 20:09:33,610 - INFO - src.training.train_autoencoder - [autoencoder] epoca 36/100 | TRAIN loss=0.000818 mse=0.000818 psnr=36.9330 ssim=0.9473 | VAL loss=0.001209 mse=0.001209 psnr=35.3580 ssim=0.9291 | 169s train, 7s val
+2026-10-22 20:12:29,062 - INFO - src.training.train_autoencoder - [autoencoder] epoca 37/100 | TRAIN loss=0.000812 mse=0.000812 psnr=36.9639 ssim=0.9475 | VAL loss=0.001216 mse=0.001216 psnr=35.3344 ssim=0.9293 | 168s train, 7s val
+2026-10-22 20:15:24,453 - INFO - src.training.train_autoencoder - [autoencoder] lr ridotto: 5.00e-04 -> 2.50e-04
+2026-10-22 20:15:24,453 - INFO - src.training.train_autoencoder - [autoencoder] epoca 38/100 | TRAIN loss=0.000808 mse=0.000808 psnr=36.9842 ssim=0.9477 | VAL loss=0.001214 mse=0.001214 psnr=35.3461 ssim=0.9293 | 168s train, 7s val
+2026-10-22 20:18:20,112 - INFO - src.training.train_autoencoder - [autoencoder] epoca 39/100 | TRAIN loss=0.000787 mse=0.000787 psnr=37.0946 ssim=0.9485 | VAL loss=0.001210 mse=0.001210 psnr=35.3653 ssim=0.9294 | 168s train, 7s val
+2026-10-22 20:21:16,148 - INFO - src.training.train_autoencoder - [autoencoder] epoca 40/100 | TRAIN loss=0.000784 mse=0.000784 psnr=37.1130 ssim=0.9486 | VAL loss=0.001204 mse=0.001204 psnr=35.3863 ssim=0.9294 | 169s train, 7s val
+2026-10-22 20:24:13,673 - INFO - src.training.train_autoencoder - [autoencoder] epoca 41/100 | TRAIN loss=0.000781 mse=0.000781 psnr=37.1303 ssim=0.9487 | VAL loss=0.001207 mse=0.001207 psnr=35.3756 ssim=0.9295 | 168s train, 7s val
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder - [autoencoder] early stopping all'epoca 41: 15 epoche senza miglioramenti di val_loss oltre min_delta=0.0
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder - ============================================================
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder -                TRAINING & INFERENCE SUMMARY              
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder - ============================================================
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder - Tempo di Training Netto : 1.92 ore (6895.45 s)
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder - Tempo di Inferenza Totale: 0.08 ore (302.72 s)
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder - Tempo Totale Esecuzione  : 2.00 ore (7198.17 s)
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder - Memoria GPU Max Allocata : 2.61 GB
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder - Memoria GPU Max Riservata: 3.03 GB
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder - Ultima validazione       : epoca 41, step 115415, 9837 cubi
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder -   loss                     0.001207
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder -   mse                      0.001207
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder -   psnr                     35.375647
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder -   ssim                     0.929497
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder - ============================================================
+2026-10-22 20:24:14,110 - INFO - src.training.train_autoencoder - [autoencoder] training terminato, storia in C:\Users\Nesya\Documents\REEP_robust_and_efficient_earth_predictor\registry\outputs\autoencoder\2026-10-22_18-24-15\artifacts\history.csv
+2026-10-22 20:24:14,511 - INFO - src.training.train_autoencoder - [autoencoder] latenti: mean=+7.22065 std=14.70149 su 1600 immagini -> diffusion.scale_factor=0.068020, diffusion.shift_factor=+7.220651
+2026-10-22 20:24:14,511 - INFO - src.training.train_autoencoder - [autoencoder] latenti per canale: mean=[+9.027, +10.736, +1.772, +7.348] std=[14.404, 18.548, 9.898, 13.028]
+2026-10-22 20:24:14,670 - INFO - src.training.train_autoencoder - [autoencoder] scale_factor e shift_factor salvati in C:\Users\Nesya\Documents\REEP_robust_and_efficient_earth_predictor\registry\outputs\autoencoder\2026-10-22_18-24-15\checkpoints\best.pt
+2026-10-22 20:24:16,528 - INFO - src.training.train_autoencoder - [autoencoder] final reconstruction figures in C:\Users\Nesya\Documents\REEP_robust_and_efficient_earth_predictor\registry\outputs\autoencoder\2026-10-22_18-24-15\results\reconstructions\final
+2026-10-22 20:24:16,531 - INFO - src.training.train_autoencoder - [autoencoder] run completed: C:\Users\Nesya\Documents\REEP_robust_and_efficient_earth_predictor\registry\outputs\autoencoder\2026-10-22_18-24-15\artifacts\training_info.json

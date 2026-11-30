@@ -1,0 +1,410 @@
+{
+  "run": {
+    "project_name": "small_no_external_conditioning",
+    "cfgdir": [
+      "C:\\Users\\Nesya\\Documents\\REEP_robust_and_efficient_earth_predictor\\registry\\configurations\\configuration_small.yaml"
+    ],
+    "seed": 42,
+    "resume_from_checkpoint": null,
+    "val_num_samples": 3,
+    "validate_only": false,
+    "scale_lr": false,
+    "allow_tf32": true,
+    "set": [
+      "diffusion.weather.source=no_external_conditioning"
+    ],
+    "show_debug_log": false
+  },
+  "paths": {
+    "raw_dir": "data/raw/train",
+    "preprocessed_dir": "data/preprocessed/n10000_s0",
+    "checkpoints_dir": "registry/checkpoints",
+    "outputs_dir": "registry/outputs"
+  },
+  "preprocessing": {
+    "name": "n10000_s0",
+    "raw_dir": "data/raw/train",
+    "limit": 10000,
+    "limit_after_drop": true,
+    "val_frac": 0.1,
+    "seed": 0,
+    "times": [
+      10
+    ],
+    "check_frames": 30,
+    "n_bands": 4,
+    "dtype": "float16",
+    "nan_options": "spatial",
+    "n_context": 10,
+    "drop_threshold": 0.5,
+    "keep_empty_frame_cubes": false,
+    "drop_static_nan_frac": null,
+    "range_sample": 256,
+    "workers": 8,
+    "chunk": 128
+  },
+  "autoencoder": {
+    "type": "vae",
+    "down_ratio": 4,
+    "mae": {
+      "stage": "pretrain",
+      "init_from": null,
+      "embed_dim": 512,
+      "depth": 8,
+      "num_heads": 8,
+      "decoder_embed_dim": 256,
+      "decoder_depth": 4,
+      "decoder_num_heads": 8,
+      "mlp_ratio": 4.0,
+      "use_checkpoint": false,
+      "mask_ratio": 0.75,
+      "mask_ramp_epochs": 8,
+      "blr": 0.0006,
+      "lr": null,
+      "min_lr": 1e-06,
+      "warmup_epochs": 5.0,
+      "weight_decay": 0.05,
+      "amp": "bf16"
+    },
+    "preprocessed_dir": "data/preprocessed/n10000_s0",
+    "T": 10,
+    "train_npy": "data/preprocessed/n10000_s0/train_T10.npy",
+    "val_npy": "data/preprocessed/n10000_s0/val_T10.npy",
+    "manifest": "data/preprocessed/n10000_s0/manifest.json",
+    "dataset_json": "data/preprocessed/n10000_s0/dataset.json",
+    "image_size": 64,
+    "batch_size": 32,
+    "num_workers": 4,
+    "num_epochs": 100,
+    "lr": 0.001,
+    "block_out_channels": [
+      64,
+      128,
+      256
+    ],
+    "layers_per_block": 2,
+    "norm_num_groups": 32,
+    "latent_channels": 4,
+    "outputs_dir": "registry/outputs/autoencoder",
+    "save_path": "vae_s2_T10_best.pth",
+    "save_checkpoints": true,
+    "resume_from": null,
+    "n_recon_examples": 8,
+    "examples_every": 5,
+    "grad_clip_norm": 1.0,
+    "weight_decay": 0.0001,
+    "save_best_by": "loss",
+    "lr_scheduler_factor": 0.5,
+    "lr_scheduler_patience": 5,
+    "early_stopping_patience": 15,
+    "early_stopping_min_delta": 0.0,
+    "data_range": 2.0,
+    "scale_factor_batches": 50,
+    "prefetch_factor": 2,
+    "persistent_workers": true
+  },
+  "condition": {
+    "T": 30,
+    "n_predict": 20,
+    "n_context": 10,
+    "n_channels": 5,
+    "steps_per_frame": 5,
+    "center_crop": 2,
+    "meso_agg": "mean",
+    "nan_options": "spatial",
+    "variables": [
+      "precipitation",
+      "sea_pressure",
+      "mean_temperature",
+      "min_temperature",
+      "max_temperature"
+    ],
+    "series_dir": "data/preprocessed/n10000_s0/condition_mean",
+    "test_splits": [
+      "iid",
+      "ood"
+    ],
+    "extract_workers": 8,
+    "model": {
+      "name": "S_Mamba",
+      "params": {
+        "d_model": 64,
+        "d_state": 16,
+        "d_conv": 2,
+        "expand": 1,
+        "d_ff": 128,
+        "e_layers": 2,
+        "dropout": 0.1,
+        "activation": "gelu",
+        "use_norm": true
+      }
+    },
+    "batch_size": 256,
+    "num_workers": 0,
+    "num_epochs": 100,
+    "lr": 0.001,
+    "weight_decay": 0.0001,
+    "grad_clip_norm": 1.0,
+    "lr_scheduler_factor": 0.5,
+    "lr_scheduler_patience": 5,
+    "early_stopping_patience": 15,
+    "early_stopping_min_delta": 0.0,
+    "outputs_dir": "registry/outputs/condition",
+    "save_checkpoints": true,
+    "n_examples": 4,
+    "examples_every": 5,
+    "pretrained_path": "latest"
+  },
+  "diffusion": {
+    "scale_factor": 0.06802031083752004,
+    "latent_normalization": "shift_scale",
+    "shift_factor": 7.220651175912979,
+    "channel_shift_factors": null,
+    "channel_scale_factors": null,
+    "disable_first_stage_autocast": true,
+    "loss_pixels": "valid",
+    "save_best_by": "rmse",
+    "input_key": "imgs",
+    "img_log_step_inteval": 1000000,
+    "log_keys": [
+      "txt"
+    ],
+    "weather": {
+      "source": "no_external_conditioning",
+      "condition_path": null
+    },
+    "network_config": {
+      "target": "sgm.modules.diffusionmodules.models.DiT.DiT",
+      "params": {
+        "depth": 12,
+        "hidden_size": 512,
+        "patch_size": 2,
+        "num_heads": 8,
+        "learn_sigma": false,
+        "use_checkpoint": true,
+        "in_channels": 4,
+        "vae_down_ratio": 4,
+        "input_size": 16,
+        "noise_image_num": 20,
+        "image_time_length": 30,
+        "climate_channel": 5,
+        "static_channel": 1,
+        "use_weather": false,
+        "use_static": false,
+        "use_frame_embedding": true,
+        "time_embed_repeat": "repeat",
+        "temporal_module_kwargs": {
+          "num_attention_heads": 4,
+          "attention_block_types": [
+            "Temporal_Self"
+          ],
+          "temporal_position_encoding": true,
+          "temporal_position_encoding_max_len": 40,
+          "temporal_attention_dim_div": 1,
+          "zero_initialize": true,
+          "gradient_checkpoint": true
+        }
+      }
+    },
+    "network_wrapper": "sgm.modules.diffusionmodules.wrappers.DiTWrapper",
+    "compile_model": false,
+    "conditioner_config": {
+      "target": "sgm.modules.GeneralConditioner",
+      "params": {
+        "emb_models": [
+          {
+            "is_trainable": true,
+            "input_key": "meso_condition_image",
+            "ucg_rate": 0.1,
+            "target": "sgm.modules.encoders.modules.Identify_Mapping",
+            "params": {
+              "param1": true
+            }
+          },
+          {
+            "is_trainable": true,
+            "input_key": "highres_condition_image",
+            "ucg_rate": 0.1,
+            "target": "sgm.modules.encoders.modules.Identify_Mapping",
+            "params": {
+              "param1": true
+            }
+          }
+        ]
+      }
+    },
+    "first_stage_config": {
+      "type": "vae",
+      "pretrained_path": "registry\\outputs\\autoencoder\\2026-10-22_18-24-15\\checkpoints\\best.pt",
+      "project_name": null,
+      "run_dir": null,
+      "params": {
+        "in_channels": 4,
+        "out_channels": 4,
+        "latent_channels": 4,
+        "block_out_channels": [
+          64,
+          128,
+          256
+        ],
+        "layers_per_block": 2,
+        "norm_num_groups": 32,
+        "image_size": 64
+      }
+    },
+    "denoiser_config": {
+      "target": "sgm.modules.diffusionmodules.denoiser.DiscreteDenoiser",
+      "params": {
+        "num_idx": 1000,
+        "weighting_config": {
+          "target": "sgm.modules.diffusionmodules.denoiser_weighting.MinSNRWeight",
+          "params": {
+            "gamma": 5.0,
+            "mode": "min"
+          }
+        },
+        "scaling_config": {
+          "target": "sgm.modules.diffusionmodules.denoiser_scaling.EpsScaling"
+        },
+        "discretization_config": {
+          "target": "sgm.modules.diffusionmodules.discretizer.LegacyDDPMDiscretization"
+        }
+      }
+    },
+    "loss_fn_config": {
+      "target": "sgm.modules.diffusionmodules.loss.StandardDiffusionLoss",
+      "params": {
+        "noise_image_num": 20,
+        "past_weight": 0.1,
+        "sigma_sampler_config": {
+          "target": "sgm.modules.diffusionmodules.sigma_sampling.DiscreteSampling",
+          "params": {
+            "num_idx": 1000,
+            "discretization_config": {
+              "target": "sgm.modules.diffusionmodules.discretizer.LegacyDDPMDiscretization"
+            }
+          }
+        }
+      }
+    },
+    "sampler_config": {
+      "target": "sgm.modules.diffusionmodules.sampling.EulerEDMSampler",
+      "params": {
+        "num_steps": 30,
+        "discretization_config": {
+          "target": "sgm.modules.diffusionmodules.discretizer.LegacyDDPMDiscretization"
+        },
+        "guider_config": {
+          "target": "sgm.modules.diffusionmodules.guiders.IdentityGuider",
+          "params": {
+            "scale": 2.0
+          }
+        }
+      }
+    },
+    "outputs_dir": "registry/outputs/diffusion",
+    "n_forecast_examples": 4
+  },
+  "data": {
+    "target": "src.dataset.dataloader_s2_dif.S2TemporalDataModule",
+    "params": {
+      "data_root": "data/raw/train",
+      "dataset_json": "data/preprocessed/n10000_s0/dataset.json",
+      "stats_json": "data/preprocessed/n10000_s0/stats.json",
+      "stats_time_key": "10",
+      "cond_stats_json": "data/preprocessed/n10000_s0/cond_stats.json",
+      "T": 30,
+      "noise_image_num": 20,
+      "n_channels": 4,
+      "resize": 64,
+      "meso_channels": 5,
+      "meso_steps_per_frame": 5,
+      "meso_center_crop": 2,
+      "meso_agg": "last",
+      "meso_time_span": "all",
+      "nan_options": "spatial",
+      "batch_size": 16,
+      "num_workers": 4,
+      "shuffle": true,
+      "do_hflip": true,
+      "stats_workers": 0,
+      "dtype": "float16"
+    }
+  },
+  "accelerate": {
+    "gradient_accumulation_steps": 1,
+    "mixed_precision": "bf16",
+    "weight_dtype": "auto",
+    "num_train_epochs": 80,
+    "max_train_steps": 45040,
+    "learning_rate": 0.0002,
+    "learning_rate_base_batch_size": 16,
+    "max_grad_norm": 1.0,
+    "optimizer": {
+      "target": "torch.optim.AdamW",
+      "params": {
+        "betas": [
+          0.9,
+          0.999
+        ],
+        "weight_decay": 0.01,
+        "eps": 1e-08
+      }
+    },
+    "lr_scheduler": "constant",
+    "lr_warmup_steps": 500,
+    "checkpointing_epochs": false,
+    "checkpointing_steps": 1000,
+    "checkpointing_steps_list": [
+      2500,
+      5000,
+      10000,
+      20000,
+      40000,
+      80000,
+      160000,
+      320000,
+      640000
+    ],
+    "checkpoints_total_limit": 50,
+    "logging_steps": 500,
+    "validate_epoch_interval": 10,
+    "validate_batch_num": 10000
+  },
+  "ens": {
+    "enabled": true,
+    "validation": true,
+    "train": false,
+    "train_cubes": 100,
+    "train_every_epochs": 1,
+    "train_fixed_subset": true,
+    "scoring": "fast",
+    "ssim_data_range": 2.0,
+    "cloud_mask": true,
+    "cloud_prob_threshold": 0.2,
+    "cloud_prob_scale": 100.0
+  },
+  "test_eval": {
+    "enabled": true,
+    "splits": [
+      "iid",
+      "ood"
+    ],
+    "checkpoint": "best",
+    "num_samples": null,
+    "subset": 2000,
+    "long_window": true,
+    "batch_size": null,
+    "export_cubes": 10,
+    "seed": 42
+  },
+  "wandb": {
+    "enabled": false,
+    "project": "REEP",
+    "entity": null,
+    "mode": "online",
+    "tags": [],
+    "upload_files": true,
+    "log_images": true
+  }
+}

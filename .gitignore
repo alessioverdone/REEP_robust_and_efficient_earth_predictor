@@ -225,9 +225,23 @@ __marimo__/
 # other/data/, where the phase-2 dataloader lives
 /data/
 src/dataset/data/
-# registry: checkpoints and run outputs stay local, only the configurations are versioned
+# registry: the configurations and the run outputs (config, log, statistics, curves,
+# reconstructions) are versioned; registry/checkpoints, the weights of every run and the
+# forecast images of the DiT (results/forecasts, ~2 GB) stay local
 registry/*
 !registry/configurations/
+!registry/outputs/
+registry/outputs/**/checkpoints/
+registry/outputs/**/results/forecasts/
+# weights saved anywhere else in a run
+registry/outputs/**/*.pt
+registry/outputs/**/*.pth
+registry/outputs/**/*.ckpt
+registry/outputs/**/*.safetensors
+registry/outputs/**/*.bin
+registry/outputs/**/*.pkl
+# the train.log of the runs, which the global *.log above would ignore
+!registry/outputs/**/*.log
 CLAUDE.md
 WORK_IN_PROGRESS_README.md
 other/

@@ -1,0 +1,620 @@
+{
+  "run": {
+    "phase": "diffusion",
+    "mode": "train",
+    "project_name": "small_0",
+    "run_id": "2026-10-23_13-00-48",
+    "status": "completed",
+    "error": null,
+    "started_at": "2026-10-23T13:00:49",
+    "ended_at": "2026-10-24T03:45:02",
+    "last_update": "2026-10-24T03:45:02",
+    "seed": 42,
+    "hostname": "DESKTOP-D9MLI5R",
+    "platform": "Windows-10-10.0.26200-SP0",
+    "python": "3.10.22",
+    "torch": "2.8.0+cu128",
+    "cuda": "12.8",
+    "cudnn": 91002,
+    "gpus": [
+      {
+        "name": "NVIDIA GeForce RTX 5080",
+        "memory_gb": 15.92
+      }
+    ],
+    "command": "C:\\Users\\Nesya\\Documents\\REEP_robust_and_efficient_earth_predictor\\src\\scripts\\run_diffusion_train.py --cfgdir configuration_small.yaml",
+    "git_commit": "054ffb3ea7477ecc1fee1032d56df1f3add0f2b5",
+    "git_dirty": false,
+    "num_processes": 1,
+    "mixed_precision": "bf16",
+    "weight_dtype": "torch.bfloat16",
+    "first_stage_dtype": "torch.bfloat16"
+  },
+  "dataset": {
+    "identity": {
+      "name": "n10000_s0",
+      "id": "e587f7eeed83"
+    },
+    "dataset_json": "data/preprocessed/n10000_s0/dataset.json",
+    "selection": {
+      "n_cubes_on_disk": 23904,
+      "limit": 10000,
+      "limit_after_drop": true,
+      "n_candidates_checked": 19339,
+      "n_candidates_dropped": 6742,
+      "n_selected": 10000
+    },
+    "splits": {
+      "train": {
+        "n_cubes": 9016,
+        "n_locations": 74
+      },
+      "val": {
+        "n_cubes": 984,
+        "n_locations": 8
+      }
+    },
+    "raw_dir": "data/raw/train",
+    "stats_json": "data/preprocessed/n10000_s0/stats.json",
+    "cond_stats_json": "data/preprocessed/n10000_s0/cond_stats.json",
+    "cubes": {
+      "train": 9016,
+      "val": 984
+    },
+    "frames": {
+      "total": 30,
+      "context": 10,
+      "predicted": 20
+    },
+    "n_channels": 4,
+    "resolution": [
+      64,
+      64
+    ],
+    "batches_per_epoch_per_process": {
+      "train": 563,
+      "val": 62
+    }
+  },
+  "first_stage": {
+    "type": "vae",
+    "pretrained_path": "registry\\outputs\\autoencoder\\2026-10-22_18-24-15\\checkpoints\\best.pt",
+    "autoencoder_run": "2026-10-22_18-24-15",
+    "autoencoder_val_best": {
+      "epoch": 26,
+      "loss": 0.0011868258205334195,
+      "mse": 0.0011868258205334195,
+      "psnr": 35.42410723417665,
+      "ssim": 0.9302602526429412
+    },
+    "trained_on_dataset": {
+      "name": "n10000_s0",
+      "id": "e587f7eeed83"
+    },
+    "latent_normalization": {
+      "mode": "shift_scale",
+      "formula": "z = (z_vae - shift_factor) * scale_factor",
+      "scale": 0.06802031083752004,
+      "scale_source": "VAE checkpoint (measured by phase 1)",
+      "shift": 7.220651175912979,
+      "shift_source": "VAE checkpoint (measured by phase 1)",
+      "measured_by_phase_1": {
+        "read_from": "VAE checkpoint (measured by phase 1)",
+        "scale_factor": 0.06802031083752004,
+        "shift_factor": 7.220651175912979,
+        "latent_mean": 7.220651175912979,
+        "latent_std": 14.70149118237195,
+        "per_channel": {
+          "mean": [
+            9.026791596596814,
+            10.736491295226852,
+            1.771719544842963,
+            7.3476022669852865
+          ],
+          "std": [
+            14.403744653300471,
+            18.54842633805726,
+            9.897883146716856,
+            13.02785684739268
+          ]
+        }
+      }
+    },
+    "latent_channels": 4,
+    "down_ratio": 4,
+    "parameters": {
+      "total": 13860648,
+      "trainable": 0
+    }
+  },
+  "model": {
+    "network": "sgm.modules.diffusionmodules.models.DiT.DiT",
+    "architecture": {
+      "depth": 12,
+      "hidden_size": 512,
+      "patch_size": 2,
+      "num_heads": 8,
+      "input_size": 16,
+      "in_channels": 4,
+      "image_time_length": 30,
+      "noise_image_num": 20
+    },
+    "parameters": {
+      "network": {
+        "total": 114717200,
+        "trainable": 114684432
+      },
+      "conditioner": {
+        "total": 0,
+        "trainable": 0
+      }
+    },
+    "latent_shape": [
+      30,
+      4,
+      16,
+      16
+    ],
+    "denoiser_weighting": "sgm.modules.diffusionmodules.denoiser_weighting.MinSNRWeight",
+    "sampler": "sgm.modules.diffusionmodules.sampling.EulerEDMSampler"
+  },
+  "training": {
+    "epochs_planned": 80,
+    "max_train_steps": 45040,
+    "epochs_completed": 80,
+    "start_epoch": 0,
+    "resumed_from": null,
+    "global_step": 45040,
+    "batch_size_per_process": 16,
+    "gradient_accumulation_steps": 1,
+    "total_batch_size": 16,
+    "optimizer": {
+      "name": "torch.optim.AdamW",
+      "lr": 0.0002,
+      "lr_effective": 0.0002,
+      "betas": [
+        0.9,
+        0.999
+      ],
+      "weight_decay": 0.01,
+      "eps": 1e-08
+    },
+    "lr_scheduler": {
+      "name": "constant",
+      "warmup_steps": 500
+    },
+    "lr_final": 0.0002,
+    "max_grad_norm": 1.0,
+    "validation": {
+      "every_epochs": 10,
+      "samples_per_cube": 3,
+      "max_batches": 10000
+    }
+  },
+  "metrics": {
+    "selection_criterion": "val_latter_rmse",
+    "train_last": {
+      "loss": 0.603797449841169,
+      "latent_rmse": 0.3102512858794807
+    },
+    "val_last": {
+      "epoch": 80,
+      "n_cubes": 984,
+      "past_mean_latent_rmse": 1.007290849771488,
+      "predict_latent_rmse": 1.1231005575309885,
+      "fromer_rmse": 0.6117922037727925,
+      "latter_rmse": 0.5747625943208468,
+      "mean_of_k_latent_rmse": 1.0384804373529888,
+      "best_of_k_latent_rmse": 1.0945392474948967
+    },
+    "val_best": {
+      "epoch": 61,
+      "global_step": 34343,
+      "past_mean_latent_rmse": 1.007290849771488,
+      "predict_latent_rmse": 1.1244553649161853,
+      "fromer_rmse": 0.6056341941076009,
+      "latter_rmse": 0.5670860023608064,
+      "mean_of_k_latent_rmse": 1.0332424467496573,
+      "best_of_k_latent_rmse": 1.0924278487636951,
+      "ENS": 0.16062087727059696
+    },
+    "lead_time_rmse": {
+      "last": {
+        "epoch": 80,
+        "model": [
+          0.6740063892109437,
+          0.695734825433198,
+          0.6127861233606134,
+          0.6656102224077168,
+          0.5426303826973937,
+          0.6717454424068207,
+          0.5432259660493547,
+          0.5751536759478031,
+          0.5144298179643492,
+          0.5914370079889887,
+          0.5092199680866435,
+          0.5891999659240008,
+          0.520854731136669,
+          0.622405662657242,
+          0.5286516657000143,
+          0.5729182175503347,
+          0.5847097890043536,
+          0.6295584678823709,
+          0.5474028138082958,
+          0.6267322017037554
+        ],
+        "baseline_context_mean": [
+          0.5952891656912107,
+          0.5998564576925178,
+          0.544061866207689,
+          0.5722513523970657,
+          0.5272087003465,
+          0.6032859466585541,
+          0.5169225009376686,
+          0.5322103035102652,
+          0.5172104628633925,
+          0.5105573807059997,
+          0.5313411059217162,
+          0.5419115777926448,
+          0.5179263231143562,
+          0.5265892867031833,
+          0.4862214375723676,
+          0.5255844022007746,
+          0.5409722730034071,
+          0.5449384239489978,
+          0.5541491762213778,
+          0.5811915363695488
+        ]
+      },
+      "best": {
+        "epoch": 61,
+        "model": [
+          0.6759196417259193,
+          0.6934446221638857,
+          0.6032050216932288,
+          0.6526680087243909,
+          0.5424077450737088,
+          0.6526453250635665,
+          0.5495335899803778,
+          0.5695604998852767,
+          0.5124793825850318,
+          0.5754907535940401,
+          0.5203202706512655,
+          0.5727712111901393,
+          0.50158728832795,
+          0.6064248667924349,
+          0.5175167015695661,
+          0.5710739347808834,
+          0.5843232903176557,
+          0.6076058687214236,
+          0.5360971930944398,
+          0.6369902623232967
+        ],
+        "baseline_context_mean": [
+          0.5952891656912107,
+          0.5998564576925178,
+          0.544061866207689,
+          0.5722513523970657,
+          0.5272087003465,
+          0.6032859466585541,
+          0.5169225009376686,
+          0.5322103035102652,
+          0.5172104628633925,
+          0.5105573807059997,
+          0.5313411059217162,
+          0.5419115777926448,
+          0.5179263231143562,
+          0.5265892867031833,
+          0.4862214375723676,
+          0.5255844022007746,
+          0.5409722730034071,
+          0.5449384239489978,
+          0.5541491762213778,
+          0.5811915363695488
+        ]
+      }
+    },
+    "ens": {
+      "val_last": {
+        "epoch": 80,
+        "ENS": 0.15703286562856703,
+        "MAD": 0.21095411831022393,
+        "OLS": 0.2885785112129105,
+        "EMD": 0.20108521079307792,
+        "SSIM": 0.08134226492753274,
+        "SSIM_RAW": 0.7549123479718257,
+        "P_MAE": 0.06672615132814122,
+        "N_MAE": 0.1549242517912272,
+        "n_cubes": 984
+      },
+      "train_last": null,
+      "samples_per_cube": 3
+    }
+  },
+  "compute": {
+    "wall_time_s": 53052.65163254738,
+    "train_time_s": 30547.942259788513,
+    "validation_time_s": 15246.327604293823,
+    "mean_epoch_train_time_s": 381.84927824735644,
+    "mean_train_cubes_per_s": 23.592114417105105,
+    "gpu_hours": 14.736847675707605,
+    "peak_gpu_memory_allocated_gb": 4.10072135925293,
+    "peak_gpu_memory_reserved_gb": 5.083984375
+  },
+  "checkpoints": {
+    "dir": "registry\\outputs\\diffusion\\2026-10-23_13-00-48\\checkpoints",
+    "best": {
+      "folder": "best",
+      "epoch": 61,
+      "global_step": 34343,
+      "criterion": "rmse",
+      "latter_rmse": 0.5670860023608064
+    },
+    "saved": [
+      {
+        "folder": "checkpoint-1000",
+        "global_step": 1000,
+        "epochs_completed": 1
+      },
+      {
+        "folder": "checkpoint-2000",
+        "global_step": 2000,
+        "epochs_completed": 3
+      },
+      {
+        "folder": "save-checkpoint-2500",
+        "global_step": 2500,
+        "epochs_completed": 4
+      },
+      {
+        "folder": "checkpoint-3000",
+        "global_step": 3000,
+        "epochs_completed": 5
+      },
+      {
+        "folder": "checkpoint-4000",
+        "global_step": 4000,
+        "epochs_completed": 7
+      },
+      {
+        "folder": "checkpoint-5000",
+        "global_step": 5000,
+        "epochs_completed": 8
+      },
+      {
+        "folder": "save-checkpoint-5000",
+        "global_step": 5000,
+        "epochs_completed": 8
+      },
+      {
+        "folder": "checkpoint-6000",
+        "global_step": 6000,
+        "epochs_completed": 10
+      },
+      {
+        "folder": "checkpoint-7000",
+        "global_step": 7000,
+        "epochs_completed": 12
+      },
+      {
+        "folder": "checkpoint-8000",
+        "global_step": 8000,
+        "epochs_completed": 14
+      },
+      {
+        "folder": "checkpoint-9000",
+        "global_step": 9000,
+        "epochs_completed": 15
+      },
+      {
+        "folder": "checkpoint-10000",
+        "global_step": 10000,
+        "epochs_completed": 17
+      },
+      {
+        "folder": "save-checkpoint-10000",
+        "global_step": 10000,
+        "epochs_completed": 17
+      },
+      {
+        "folder": "checkpoint-11000",
+        "global_step": 11000,
+        "epochs_completed": 19
+      },
+      {
+        "folder": "checkpoint-12000",
+        "global_step": 12000,
+        "epochs_completed": 21
+      },
+      {
+        "folder": "checkpoint-13000",
+        "global_step": 13000,
+        "epochs_completed": 23
+      },
+      {
+        "folder": "checkpoint-14000",
+        "global_step": 14000,
+        "epochs_completed": 24
+      },
+      {
+        "folder": "checkpoint-15000",
+        "global_step": 15000,
+        "epochs_completed": 26
+      },
+      {
+        "folder": "checkpoint-16000",
+        "global_step": 16000,
+        "epochs_completed": 28
+      },
+      {
+        "folder": "checkpoint-17000",
+        "global_step": 17000,
+        "epochs_completed": 30
+      },
+      {
+        "folder": "checkpoint-18000",
+        "global_step": 18000,
+        "epochs_completed": 31
+      },
+      {
+        "folder": "checkpoint-19000",
+        "global_step": 19000,
+        "epochs_completed": 33
+      },
+      {
+        "folder": "checkpoint-20000",
+        "global_step": 20000,
+        "epochs_completed": 35
+      },
+      {
+        "folder": "save-checkpoint-20000",
+        "global_step": 20000,
+        "epochs_completed": 35
+      },
+      {
+        "folder": "checkpoint-21000",
+        "global_step": 21000,
+        "epochs_completed": 37
+      },
+      {
+        "folder": "checkpoint-22000",
+        "global_step": 22000,
+        "epochs_completed": 39
+      },
+      {
+        "folder": "checkpoint-23000",
+        "global_step": 23000,
+        "epochs_completed": 40
+      },
+      {
+        "folder": "checkpoint-24000",
+        "global_step": 24000,
+        "epochs_completed": 42
+      },
+      {
+        "folder": "checkpoint-25000",
+        "global_step": 25000,
+        "epochs_completed": 44
+      },
+      {
+        "folder": "checkpoint-26000",
+        "global_step": 26000,
+        "epochs_completed": 46
+      },
+      {
+        "folder": "checkpoint-27000",
+        "global_step": 27000,
+        "epochs_completed": 47
+      },
+      {
+        "folder": "checkpoint-28000",
+        "global_step": 28000,
+        "epochs_completed": 49
+      },
+      {
+        "folder": "checkpoint-29000",
+        "global_step": 29000,
+        "epochs_completed": 51
+      },
+      {
+        "folder": "checkpoint-30000",
+        "global_step": 30000,
+        "epochs_completed": 53
+      },
+      {
+        "folder": "checkpoint-31000",
+        "global_step": 31000,
+        "epochs_completed": 55
+      },
+      {
+        "folder": "checkpoint-32000",
+        "global_step": 32000,
+        "epochs_completed": 56
+      },
+      {
+        "folder": "checkpoint-33000",
+        "global_step": 33000,
+        "epochs_completed": 58
+      },
+      {
+        "folder": "checkpoint-34000",
+        "global_step": 34000,
+        "epochs_completed": 60
+      },
+      {
+        "folder": "checkpoint-35000",
+        "global_step": 35000,
+        "epochs_completed": 62
+      },
+      {
+        "folder": "checkpoint-36000",
+        "global_step": 36000,
+        "epochs_completed": 63
+      },
+      {
+        "folder": "checkpoint-37000",
+        "global_step": 37000,
+        "epochs_completed": 65
+      },
+      {
+        "folder": "checkpoint-38000",
+        "global_step": 38000,
+        "epochs_completed": 67
+      },
+      {
+        "folder": "checkpoint-39000",
+        "global_step": 39000,
+        "epochs_completed": 69
+      },
+      {
+        "folder": "checkpoint-40000",
+        "global_step": 40000,
+        "epochs_completed": 71
+      },
+      {
+        "folder": "save-checkpoint-40000",
+        "global_step": 40000,
+        "epochs_completed": 71
+      },
+      {
+        "folder": "checkpoint-41000",
+        "global_step": 41000,
+        "epochs_completed": 72
+      },
+      {
+        "folder": "checkpoint-42000",
+        "global_step": 42000,
+        "epochs_completed": 74
+      },
+      {
+        "folder": "checkpoint-43000",
+        "global_step": 43000,
+        "epochs_completed": 76
+      },
+      {
+        "folder": "checkpoint-44000",
+        "global_step": 44000,
+        "epochs_completed": 78
+      },
+      {
+        "folder": "checkpoint-45000",
+        "global_step": 45000,
+        "epochs_completed": 79
+      },
+      {
+        "folder": "checkpoint-45040",
+        "global_step": 45040,
+        "epochs_completed": 80
+      }
+    ]
+  },
+  "outputs": {
+    "root": "registry\\outputs\\diffusion\\2026-10-23_13-00-48",
+    "config": "registry\\outputs\\diffusion\\2026-10-23_13-00-48\\artifacts\\config.json",
+    "history": "registry\\outputs\\diffusion\\2026-10-23_13-00-48\\artifacts\\history.csv",
+    "lead_time": "registry\\outputs\\diffusion\\2026-10-23_13-00-48\\artifacts\\lead_time.csv",
+    "log": "registry\\outputs\\diffusion\\2026-10-23_13-00-48\\artifacts\\train.log",
+    "curves": "registry\\outputs\\diffusion\\2026-10-23_13-00-48\\results\\curves",
+    "forecasts": "registry\\outputs\\diffusion\\2026-10-23_13-00-48\\results\\forecasts"
+  }
+}
