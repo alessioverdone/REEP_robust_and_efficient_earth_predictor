@@ -110,7 +110,7 @@ import torch  # noqa: E402
 from accelerate.utils import set_seed  # noqa: E402
 from torch.utils.data import DataLoader, Dataset  # noqa: E402
 
-from src.config import PathsCfg, project_path, use_project_dir  # noqa: E402
+from src.config import PathsCfg, project_path, use_project_dir, validate_config  # noqa: E402
 from src.dataset.dataset_info import load_dataset_info  # noqa: E402
 # lo scoring ENS sta in src/utils/ens_metrics.py, condiviso con il training loop
 # e con evaluate_ae_ens.py
@@ -268,11 +268,26 @@ def selection_suffix(args) -> str:
     (--subset / --max-cubes): i suoi file non devono sovrascrivere quelli dello split
     intero, che costano ore, e un giro di prova e' proprio il caso in cui capita.
     """
+    return selection_part(args) + weather_suffix(args)
+
+
+def selection_part(args) -> str:
     if args.subset:
         return f"_subset{args.subset}" + (f"_seed{args.subset_seed}" if args.subset_seed else "")
     if args.max_cubes:
         return f"_first{args.max_cubes}"
     return ""
+
+
+def weather_suffix(args) -> str:
+    """
+    '_weather_<source>' when --weather / --weather-predictor change the weather of the
+    run: those results must not overwrite the ones made with the weather of its training.
+    """
+    weather = getattr(args, "weather", "run")
+    if weather == "run" and getattr(args, "weather_predictor", None) is None:
+        return ""
+    return f"_weather_{'predicted' if weather == 'run' else weather}"
 
 
 def save_results(out_dir: Path, split: str, n_samples: int,
@@ -386,6 +401,9 @@ def prepare_bundle(spec: viz.SplitSpec, args, cfg, ckpt: Path, device: torch.dev
             torch.cuda.empty_cache()
         state["bundle"] = viz.load_dit(split_cfg, ckpt, device)
         state["windows"] = (n_context, n_target)
+    # observed or predicted weather of the target frames, data.params.meso_source of
+    # the run (or of --weather): the predictor forecasts the windows it was trained on
+    viz.attach_eval_weather(split_cfg, state["bundle"], device)
     return n_context, n_target, split_cfg, state["bundle"]
 
 
@@ -628,8 +646,34 @@ def parse_args(argv: Optional[Sequence[str]] = None):
     p.add_argument("--merged-root", type=str, default=None,
                    help="dove si salvano i cubi test fusi context+target "
                         "(default: <preprocessed_dir>/merged_test)")
+    p.add_argument("--weather", choices=("run", "oracle", "predicted"), default="run",
+                   help="weather of the target frames: run = as in the training of the run "
+                        "(data.params.meso_source); oracle = observed; predicted = forecast by the "
+                        "frozen predictor (e.g. a DiT trained on the observed weather, tested on the "
+                        "forecast one)")
+    p.add_argument("--weather-predictor", type=str, default=None, metavar="RUN",
+                   help="with --weather predicted: a predictor run folder or best.pt "
+                        "(default: the one of the run, or latest)")
     p.add_argument("--log-level", default="INFO")
     return p.parse_args(argv)
+
+
+def apply_weather_override(cfg, args) -> None:
+    """--weather / --weather-predictor on the config of the run (in place, then validated)."""
+    weather = getattr(args, "weather", "run")
+    predictor = getattr(args, "weather_predictor", None)
+    if weather == "run" and predictor is None:
+        return
+    if predictor is not None and weather == "oracle":
+        raise SystemExit("--weather-predictor goes with --weather predicted")
+    params = cfg.data.params
+    if weather != "run":
+        params.meso_source = weather
+    if predictor is not None:
+        params.meso_predictor = predictor
+    validate_config(cfg)
+    log.info(f"weather of the target frames: {params.meso_source}"
+             + (f" ({params.meso_predictor})" if params.meso_source == "predicted" else ""))
 
 
 def evaluate_run(args, raise_on_failure: bool = True) -> List[Dict[str, object]]:
@@ -657,6 +701,7 @@ def evaluate_run(args, raise_on_failure: bool = True) -> List[Dict[str, object]]
 
     run_dir = viz.resolve_run(args.model, family_dir)
     cfg = viz.load_run_config(run_dir)
+    apply_weather_override(cfg, args)
     ckpt = viz.resolve_dit_checkpoint(run_dir, args.checkpoint)
     device = viz.resolve_device(args.device)
 

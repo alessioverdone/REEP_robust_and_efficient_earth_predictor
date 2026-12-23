@@ -43,6 +43,7 @@ from src.training.run_outputs import (count_parameters, environment_info, relati
                                       save_run_config, write_json)
 from src.training.ens_eval import ENS_KEYS, EnsEvaluator, wrap_with_cloud_mask
 from src.training.state import TrainState
+from src.model.weather_predictor import attach_weather_predictor, build_weather_predictor
 from src.utils.example_export import dataset_files, pick_cubes, save_cube_forecast
 from src.utils.plots import plot_diffusion_history, plot_lead_time_rmse
 
@@ -1135,6 +1136,15 @@ def setup_dataloader(cfg,
     datamodule = instantiate_from_config(config_data)
     with accelerator.main_process_first():
         datamodule.setup("fit")
+    # data.params.meso_source=predicted: a frozen predictor in front of the conditioner
+    # replaces the weather of the target frames in every batch (training, validation,
+    # ENS on the training cubes), normalized as this dataset normalizes the observed one
+    if config_data.params.meso_source == "predicted":
+        attach_weather_predictor(conditioner,
+                                 build_weather_predictor(cfg,
+                                                         datamodule.train_dataset.meso_lo,
+                                                         datamodule.train_dataset.meso_hi,
+                                                         accelerator.device))
     loss_on_valid = config_diffusion.loss_pixels == "valid"
     # loss_pixels=valid: the training cubes carry the cloud mask of their target frames
     # (read from the original .npz, same rule as the ENS), to leave the cloudy pixels

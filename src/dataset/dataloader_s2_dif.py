@@ -382,6 +382,389 @@ def aggregate_meso(
 
 
 # ---------------------------------------------------------------------------
+# Weather of the DiT, other modes (data.params.meso_mode, meso_missing_value)
+# ---------------------------------------------------------------------------
+# meso_mode:
+#   frame  one value per frame and variable (meso_agg): (T, C), the historical
+#          input (with meso_missing_value=None it is computed by load_meso_dynamic)
+#   days   every day of the frame, 2x2 central cells: (T, steps_per_frame * C),
+#          day-major (day 0 of the frame: C variables, then day 1, ...)
+#   zero   no weather: (T, C) of zeros (ablation)
+#   map    the whole map pooled on a grid x grid grid, one value per frame and
+#          variable (meso_agg): (T, grid * grid * C), flattened (row, column, variable)
+#   map_days  as map, every day of the frame: (T, grid * grid * steps_per_frame * C),
+#          flattened (row, column, day, variable)
+# The map modes are read by the MapClimateEmbedder of the DiT
+# (network_config.params.climate_embedder=map), which unflattens them.
+MESO_MODES = ("frame", "days", "zero", "map", "map_days")
+MESO_MAP_MODES = ("map", "map_days")
+
+
+def meso_feature_count(mode: str,
+                       meso_channels: int,
+                       steps_per_frame: int,
+                       grid_size: int = 10) -> int:
+    """Values per frame of meso_condition_image: the climate_channel of the DiT."""
+    if mode == "days":
+        return meso_channels * steps_per_frame
+    if mode == "map":
+        return grid_size * grid_size * meso_channels
+    if mode == "map_days":
+        return grid_size * grid_size * steps_per_frame * meso_channels
+    return meso_channels
+
+
+def pool_meso_map(x: np.ndarray,
+                  n_channels: int,
+                  n_days: int,
+                  grid_size: int,
+                  source: Any = MESO_DYNAMIC_KEY) -> np.ndarray:
+    """
+    mesodynamic (H, W, C, days), missing cells already NaN -> (n_days, grid,
+    grid, n_channels): mean of blocks of (H / grid) x (W / grid) cells, the
+    missing ones ignored. A block with every cell missing takes the mean of
+    the whole map of that day and variable; what stays NaN (whole map missing)
+    is set to mid-scale by the caller.
+    """
+    if x.ndim != 4:
+        raise ValueError(f"{source}: {MESO_DYNAMIC_KEY} of shape {x.shape}, (H, W, C, days) expected")
+    height, width, channels, days = x.shape
+    if channels < n_channels or days < n_days:
+        raise ValueError(f"{source}: {MESO_DYNAMIC_KEY} of shape {x.shape}, "
+                         f"{n_channels} variables and {n_days} days needed")
+    if height % grid_size or width % grid_size:
+        raise ValueError(f"{source}: map of {height}x{width} cells, "
+                         f"meso_grid_size={grid_size} must divide both sides")
+    x = x[:, :, :n_channels, :n_days]
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore",
+                                message="Mean of empty slice")
+        whole_map = np.nanmean(x,
+                               axis=(0, 1))                      # (C, days)
+        blocks = np.nanmean(x.reshape(grid_size,
+                                      height // grid_size,
+                                      grid_size,
+                                      width // grid_size,
+                                      n_channels,
+                                      n_days),
+                            axis=(1, 3))                         # (grid, grid, C, days)
+    blocks = np.where(np.isnan(blocks),
+                      whole_map,
+                      blocks)
+    return np.ascontiguousarray(blocks.transpose(3, 0, 1, 2),
+                                dtype=np.float32)               # (days, grid, grid, C)
+
+
+def _frame_of_days(days: np.ndarray,
+                   n_time: int,
+                   steps_per_frame: int,
+                   agg: str) -> np.ndarray:
+    """(n_time * steps, ...) one value per day -> (n_time, ...) with meso_agg, as aggregate_meso."""
+    x = days.reshape(n_time,
+                     steps_per_frame,
+                     *days.shape[1:])
+    if agg == "last":
+        return x[:, -1]
+    if agg == "first":
+        return x[:, 0]
+    if agg == "mean":
+        return x.mean(axis=1)
+    if agg == "sum":
+        return x.sum(axis=1)
+    raise ValueError(f"meso_agg={agg!r} unknown, values: last, first, mean, sum")
+
+
+def _aggregate_or_nan(md: np.ndarray,
+                      n_channels: int,
+                      n_time: int,
+                      steps_per_frame: int,
+                      center_crop: int,
+                      agg: str,
+                      source: Any) -> np.ndarray:
+    """aggregate_meso, with NaN where every day of the frame is missing whatever agg ('sum' would give 0)."""
+    kwargs = dict(n_channels=n_channels,
+                  n_time=n_time,
+                  steps_per_frame=steps_per_frame,
+                  center_crop=center_crop,
+                  source=source)
+    series = aggregate_meso(md,
+                            agg=agg,
+                            **kwargs)
+    if agg != "mean":
+        series[np.isnan(aggregate_meso(md,
+                                       agg="mean",
+                                       **kwargs))] = np.nan
+    return series
+
+
+def reduce_meso_condition(md: np.ndarray,
+                          mode: str,
+                          n_channels: int,
+                          n_time: int,
+                          steps_per_frame: int,
+                          center_crop: int,
+                          agg: str,
+                          missing_value: Optional[float],
+                          source: Any = MESO_DYNAMIC_KEY,
+                          grid_size: int = 10) -> np.ndarray:
+    """
+    mesodynamic (H, W, C, days) -> the weather of meso_mode, not normalized:
+        frame  (n_time, C)
+        days   (n_time, steps_per_frame, C)
+        zero   (n_time, C) of zeros
+        map    (n_time, grid_size, grid_size, C), see pool_meso_map
+        map_days  (n_time, grid_size, grid_size, steps_per_frame, C)
+    The cells equal to missing_value (EarthNet2021: -4.5 in sea_pressure) are
+    missing; a value still missing after the mean of the central cells (all of
+    them missing) is taken from the mean of the whole map, as the Condition
+    Predictor series do (src/dataset/meso_series.py). What stays NaN (whole map
+    missing) is set to mid-scale by the caller, as in the historical path.
+    """
+    if mode not in MESO_MODES:
+        raise ValueError(f"meso_mode={mode!r} unknown, values: {MESO_MODES}")
+    if mode == "zero":
+        return np.zeros((n_time, n_channels),
+                        dtype=np.float32)
+    x = md.astype(np.float32)
+    if missing_value is not None:
+        x[x == np.float32(missing_value)] = np.nan
+    if mode in MESO_MAP_MODES:
+        days = pool_meso_map(x,
+                             n_channels,
+                             n_time * steps_per_frame,
+                             grid_size,
+                             source)                            # (days, grid, grid, C)
+        if mode == "map":
+            return _frame_of_days(days,
+                                  n_time,
+                                  steps_per_frame,
+                                  agg)
+        days = days.reshape(n_time,
+                            steps_per_frame,
+                            *days.shape[1:])                    # (T, steps, grid, grid, C)
+        return np.ascontiguousarray(days.transpose(0, 2, 3, 1, 4))
+    if mode == "frame":
+        frames, steps, frame_agg = n_time, steps_per_frame, agg
+    else:
+        # one "frame" per day: every day of the frame kept
+        frames, steps, frame_agg = n_time * steps_per_frame, 1, "last"
+    series = _aggregate_or_nan(x,
+                               n_channels,
+                               frames,
+                               steps,
+                               center_crop,
+                               frame_agg,
+                               source)
+    missing = np.isnan(series)
+    if missing.any():
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore",
+                                    message="Mean of empty slice")
+            whole_map = _aggregate_or_nan(x,
+                                          n_channels,
+                                          frames,
+                                          steps,
+                                          min(x.shape[0], x.shape[1]),
+                                          frame_agg,
+                                          source)
+        series[missing] = whole_map[missing]
+    if mode == "days":
+        series = series.reshape(n_time,
+                                steps_per_frame,
+                                n_channels)
+    return series
+
+
+def reduce_meso_map_with_days(md: np.ndarray,
+                              n_channels: int,
+                              n_time: int,
+                              steps_per_frame: int,
+                              agg: str,
+                              missing_value: Optional[float],
+                              n_context_days: int,
+                              source: Any = MESO_DYNAMIC_KEY,
+                              grid_size: int = 10) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    meso_mode=map with the weather predicted by the map predictor: (the map of
+    every frame (n_time, grid, grid, C), as reduce_meso_condition; the maps of
+    the first n_context_days days (n_context_days, grid, grid, C), the input of
+    the predictor), both not normalized and from the same pooled days.
+    """
+    x = md.astype(np.float32)
+    if missing_value is not None:
+        x[x == np.float32(missing_value)] = np.nan
+    days = pool_meso_map(x,
+                         n_channels,
+                         n_time * steps_per_frame,
+                         grid_size,
+                         source)                                # (days, grid, grid, C)
+    return (_frame_of_days(days,
+                           n_time,
+                           steps_per_frame,
+                           agg),
+            np.ascontiguousarray(days[:n_context_days]))
+
+
+def flip_meso_map(meso: torch.Tensor,
+                  grid_size: int) -> torch.Tensor:
+    """(T, grid * grid * K) of a map mode -> the same with the columns of the grid reversed (horizontal flip)."""
+    frames = meso.shape[0]
+    return torch.flip(meso.reshape(frames,
+                                   grid_size,
+                                   grid_size,
+                                   -1),
+                      dims=[2]).reshape(frames, -1)
+
+
+def meso_stats_path(cond_stats_json: str,
+                    mode: str,
+                    agg: str,
+                    missing_value: Optional[float],
+                    grid_size: int = 10) -> Path:
+    """
+    The min / max of the weather of a meso_mode, next to cond_stats.json. The
+    historical input (frame, no missing_value) keeps using cond_stats.json.
+    """
+    tag = "none" if missing_value is None else f"{missing_value:g}"
+    if mode == "frame":
+        name = f"meso_stats_frame_{agg}"
+    elif mode == "map":
+        name = f"meso_stats_map_g{grid_size}_{agg}"
+    elif mode == "map_days":
+        name = f"meso_stats_map_days_g{grid_size}"
+    else:
+        name = f"meso_stats_{mode}"
+    return Path(cond_stats_json).parent / f"{name}_mv{tag}.json"
+
+
+def uses_meso_stats(mode: str,
+                    missing_value: Optional[float]) -> bool:
+    """True when the weather is normalized with meso_stats_path instead of the meso part of cond_stats.json."""
+    return mode in ("days", *MESO_MAP_MODES) or (mode == "frame" and missing_value is not None)
+
+
+def _scan_meso_one(path_str: str) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """min / max per variable of the weather of a cube, in the meso_mode of _SCAN_CFG."""
+    cfg = _SCAN_CFG
+    try:
+        with np.load(path_str) as z:
+            md = z[MESO_DYNAMIC_KEY]
+        series = reduce_meso_condition(md,
+                                       cfg["meso_mode"],
+                                       cfg["meso_channels"],
+                                       cfg["T"],
+                                       cfg["steps_per_frame"],
+                                       cfg["meso_center_crop"],
+                                       cfg["meso_agg"],
+                                       cfg["missing_value"],
+                                       source=path_str,
+                                       grid_size=cfg.get("grid_size", 10))
+    except Exception as exc:
+        logger.warning(f"[stats] cube skipped, {Path(path_str).name}: {exc}")
+        return None
+    flat = series.reshape(-1, cfg["meso_channels"])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="All-NaN slice encountered")
+        return np.nanmin(flat, axis=0), np.nanmax(flat, axis=0)
+
+
+def ensure_meso_stats(cache_path: Path,
+                      train_files: Sequence[Path],
+                      meso_mode: str,
+                      meso_channels: int,
+                      T: int,
+                      steps_per_frame: int,
+                      meso_center_crop: int,
+                      meso_agg: str,
+                      missing_value: Optional[float],
+                      workers: int = 0,
+                      grid_size: int = 10) -> Dict[str, Any]:
+    """
+    Loads the min / max of the weather of meso_mode from cache_path when they
+    were computed with the same parameters on a train split of the same size,
+    otherwise computes them on train_files (mesodynamic only) and writes them.
+    """
+    params = {"meso_mode": meso_mode,
+              "meso_channels": meso_channels,
+              "T": T,
+              "steps_per_frame": steps_per_frame,
+              "meso_center_crop": meso_center_crop,
+              "meso_agg": meso_agg,
+              "missing_value": missing_value,
+              "n_train_files": len(train_files)}
+    if meso_mode in MESO_MAP_MODES:
+        # only the map modes depend on the grid: the other caches keep their parameters
+        params["grid_size"] = grid_size
+    cache = Path(cache_path)
+    if cache.is_file():
+        payload = json.loads(cache.read_text())
+        if payload.get("parameters") == params:
+            logger.info(f"Weather statistics reused from {cache}")
+            return payload
+        logger.warning(f"{cache} was computed with other parameters or another split: computing it again")
+
+    logger.info(f"Min / max of the weather (meso_mode={meso_mode}, missing_value={missing_value}) "
+                f"on {len(train_files)} train cubes...")
+    lo = np.full(meso_channels, np.inf)
+    hi = np.full(meso_channels, -np.inf)
+    paths = [str(f) for f in train_files]
+    every = max(1, len(paths) // 20)
+    t0 = time.time()
+    n_ok = 0
+    scan_cfg = {k: v for k, v in params.items() if k != "n_train_files"}
+
+    def accumulate(res):
+        nonlocal lo, hi, n_ok
+        if res is None:
+            return
+        lo = np.fmin(lo, res[0])
+        hi = np.fmax(hi, res[1])
+        n_ok += 1
+
+    if workers and workers > 1:
+        with mp.Pool(processes=workers, initializer=_init_scan, initargs=(scan_cfg,)) as pool:
+            for i, res in enumerate(pool.imap_unordered(_scan_meso_one, paths, chunksize=4), 1):
+                accumulate(res)
+                _log_progress(i, len(paths), t0, every)
+    else:
+        _init_scan(scan_cfg)
+        for i, path in enumerate(paths, 1):
+            accumulate(_scan_meso_one(path))
+            _log_progress(i, len(paths), t0, every)
+    if n_ok == 0:
+        raise RuntimeError("no readable cube for the weather statistics")
+
+    payload = {"parameters": params,
+               "n_cubes": n_ok,
+               "normalization": "x_norm = 2*(x - lo)/(hi - lo) - 1, clip [-1,1], per variable",
+               "meso": {"lo": [float(v) for v in lo],
+                        "hi": [float(v) for v in hi]}}
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache.with_name(f"{cache.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2))
+    os.replace(tmp, cache)
+    logger.info(f"Weather statistics saved in {cache}: lo={_fmt(payload['meso']['lo'])} "
+                f"hi={_fmt(payload['meso']['hi'])}")
+    return payload
+
+
+def load_meso_stats(cache_path: Path,
+                    meso_mode: str,
+                    missing_value: Optional[float]) -> Dict[str, Any]:
+    """The weather statistics written by the training (ensure_meso_stats), read only: evaluation."""
+    cache = Path(cache_path)
+    if not cache.is_file():
+        raise SystemExit(f"{cache} not found: it is written by the training with "
+                         f"data.params.meso_mode={meso_mode}, meso_missing_value={missing_value}")
+    payload = json.loads(cache.read_text())
+    found = payload.get("parameters", {})
+    if found.get("meso_mode") != meso_mode or found.get("missing_value") != missing_value:
+        raise SystemExit(f"{cache} holds the statistics of meso_mode={found.get('meso_mode')}, "
+                         f"missing_value={found.get('missing_value')}")
+    return payload
+
+
+# ---------------------------------------------------------------------------
 # Statistiche di normalizzazione
 # ---------------------------------------------------------------------------
 def load_highres_stats(
@@ -680,6 +1063,10 @@ class S2DiffusionCubeDataset(Dataset):
         meso_time_span: str = "all",
         do_hflip: bool = False,
         return_paths: bool = False,
+        meso_mode: str = "frame",
+        meso_missing_value: Optional[float] = None,
+        meso_grid_size: int = 10,
+        meso_context_days: bool = False,
         dtype: torch.dtype = torch.float16,
         resize: Optional[int] = None,
     ):
@@ -704,6 +1091,16 @@ class S2DiffusionCubeDataset(Dataset):
         self.meso_center_crop = int(meso_center_crop)
         self.meso_agg = str(meso_agg)
         self.meso_time_span = meso_time_span
+        if meso_mode not in MESO_MODES:
+            raise ValueError(f"meso_mode={meso_mode!r} unknown, values: {MESO_MODES}")
+        self.meso_mode = meso_mode
+        self.meso_missing_value = None if meso_missing_value is None else float(meso_missing_value)
+        self.meso_grid_size = int(meso_grid_size)
+        # the weather maps of the context days, the input of the map predictor
+        # (data.params.meso_source=predicted with meso_mode=map)
+        self.meso_context_days = bool(meso_context_days)
+        if self.meso_context_days and (self.meso_mode != "map" or meso_time_span != "all"):
+            raise ValueError("meso_context_days needs meso_mode=map and meso_time_span=all")
 
         self.do_hflip = bool(do_hflip)
         self.return_paths = bool(return_paths)
@@ -735,6 +1132,55 @@ class S2DiffusionCubeDataset(Dataset):
                              size=(self.resize, self.resize),
                              mode="area")
 
+    def _meso_map_with_days(self,
+                            path: Path) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        (meso_mode=map normalized, (T, grid * grid * C); the maps of the context
+        days in the units of the cubes, (n_context * steps, grid, grid, C)).
+        """
+        with np.load(path) as z:
+            md = z[MESO_DYNAMIC_KEY]
+        meso, days = reduce_meso_map_with_days(md,
+                                               self.meso_channels,
+                                               self.T,
+                                               self.steps_per_frame,
+                                               self.meso_agg,
+                                               self.meso_missing_value,
+                                               self.n_context * self.steps_per_frame,
+                                               source=path,
+                                               grid_size=self.meso_grid_size)
+        meso = minmax_pm1(meso,
+                          self.meso_lo.reshape(-1),
+                          self.meso_hi.reshape(-1))
+        return (np.ascontiguousarray(meso.reshape(self.T, -1),
+                                     dtype=np.float32),
+                days)
+
+    def _meso_condition(self,
+                        path: Path) -> np.ndarray:
+        """The weather of meso_mode, normalized: (T, meso_features) (see reduce_meso_condition)."""
+        if self.meso_mode == "zero":
+            return np.zeros((self.T, self.meso_channels),
+                            dtype=np.float32)
+        with np.load(path) as z:
+            md = z[MESO_DYNAMIC_KEY]
+        meso = reduce_meso_condition(md,
+                                     self.meso_mode,
+                                     self.meso_channels,
+                                     self.T,
+                                     self.steps_per_frame,
+                                     self.meso_center_crop,
+                                     self.meso_agg,
+                                     self.meso_missing_value,
+                                     source=path,
+                                     grid_size=self.meso_grid_size)
+        # lo / hi per variable, broadcast on the last axis in every mode
+        meso = minmax_pm1(meso,
+                          self.meso_lo.reshape(-1),
+                          self.meso_hi.reshape(-1))
+        return np.ascontiguousarray(meso.reshape(self.T, -1),
+                                    dtype=np.float32)
+
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         path = self.files[idx]
 
@@ -749,15 +1195,21 @@ class S2DiffusionCubeDataset(Dataset):
         static = minmax_pm1(static, self.static_lo, self.static_hi)
 
         # --- mesodynamic: crop 2x2 centrale + allineamento 1:5 --------------
-        meso = load_meso_dynamic(
-            path,
-            n_channels=self.meso_channels,
-            n_time=self.T,
-            steps_per_frame=self.steps_per_frame,
-            center_crop=self.meso_center_crop,
-            agg=self.meso_agg,
-        )
-        meso = minmax_pm1(meso, self.meso_lo, self.meso_hi)
+        context_days = None
+        if self.meso_context_days:
+            meso, context_days = self._meso_map_with_days(path)
+        elif self.meso_mode == "frame" and self.meso_missing_value is None:
+            meso = load_meso_dynamic(
+                path,
+                n_channels=self.meso_channels,
+                n_time=self.T,
+                steps_per_frame=self.steps_per_frame,
+                center_crop=self.meso_center_crop,
+                agg=self.meso_agg,
+            )
+            meso = minmax_pm1(meso, self.meso_lo, self.meso_hi)
+        else:
+            meso = self._meso_condition(path)
         if self.meso_time_span == "future":
             meso = meso[-self.n_predict :]
 
@@ -799,6 +1251,12 @@ class S2DiffusionCubeDataset(Dataset):
         if self.do_hflip and torch.rand(1).item() < 0.5:
             imgs_t = torch.flip(imgs_t, dims=[-1])
             static_t = torch.flip(static_t, dims=[-1])
+            if self.meso_mode in MESO_MAP_MODES:
+                # the weather map has a spatial extent: same flip of its columns
+                meso_t = flip_meso_map(meso_t,
+                                       self.meso_grid_size)
+            if context_days is not None:
+                context_days = context_days[:, :, ::-1]
             flipped = True
 
         H, W = imgs_t.shape[-2], imgs_t.shape[-1]
@@ -810,6 +1268,10 @@ class S2DiffusionCubeDataset(Dataset):
             "crop_coords_top_left": torch.tensor([0, 0], dtype=torch.long),
             "target_size_as_tuple": torch.tensor([H, W], dtype=torch.long),
         }
+        if context_days is not None:
+            # units of the cubes, float32 (NaN where the whole map is missing):
+            # normalized by the map predictor with its own min / max
+            out["meso_context_days"] = torch.from_numpy(np.ascontiguousarray(context_days))
         if self.do_hflip:
             # MaskedCubeDataset flips the cloud mask the same way (and removes the
             # key); without it, the training loop does
@@ -852,6 +1314,12 @@ class S2TemporalDataModule(_DataModuleBase):
         meso_center_crop: int = 2,
         meso_agg: str = "last",
         meso_time_span: str = "all",
+        meso_mode: str = "frame",
+        meso_missing_value: Optional[float] = None,
+        meso_features: Optional[int] = None,
+        meso_grid_size: int = 10,
+        meso_source: str = "oracle",
+        meso_predictor: str = "latest",
 
         # dataloader
         batch_size: int = 16,
@@ -890,6 +1358,23 @@ class S2TemporalDataModule(_DataModuleBase):
         self.meso_center_crop = int(meso_center_crop)
         self.meso_agg = str(meso_agg)
         self.meso_time_span = str(meso_time_span)
+        self.meso_mode = str(meso_mode)
+        self.meso_missing_value = None if meso_missing_value is None else float(meso_missing_value)
+        self.meso_grid_size = int(meso_grid_size)
+        # oracle = observed weather; predicted = the weather of the target frames is
+        # replaced on the GPU by a frozen predictor (src/model/weather_predictor.py),
+        # attached to the conditioner by the trainer: the dataloader only gives the
+        # maps of the context days, read by the map predictor
+        self.meso_source = str(meso_source)
+        self.meso_predictor = str(meso_predictor)
+        self.meso_context_days = self.meso_source == "predicted" and self.meso_mode == "map"
+        expected = meso_feature_count(self.meso_mode,
+                                      self.meso_channels,
+                                      self.meso_steps_per_frame,
+                                      self.meso_grid_size)
+        if meso_features is not None and int(meso_features) != expected:
+            raise ValueError(f"meso_features={meso_features}, but meso_mode={self.meso_mode} "
+                             f"gives {expected} values per frame")
 
         self.batch_size = int(batch_size)
         self.num_workers = int(num_workers)
@@ -1003,11 +1488,34 @@ class S2TemporalDataModule(_DataModuleBase):
         )
             
    
+        meso = cond["meso"]
+        if uses_meso_stats(self.meso_mode,
+                           self.meso_missing_value):
+            meso = ensure_meso_stats(meso_stats_path(self.cond_stats_json,
+                                                     self.meso_mode,
+                                                     self.meso_agg,
+                                                     self.meso_missing_value,
+                                                     self.meso_grid_size),
+                                     train_files,
+                                     self.meso_mode,
+                                     self.meso_channels,
+                                     self.T,
+                                     self.meso_steps_per_frame,
+                                     self.meso_center_crop,
+                                     self.meso_agg,
+                                     self.meso_missing_value,
+                                     workers=self.stats_workers,
+                                     grid_size=self.meso_grid_size)["meso"]
+        logger.info(f"Weather of the DiT: meso_mode={self.meso_mode}, "
+                    f"missing_value={self.meso_missing_value}"
+                    + (f", grid {self.meso_grid_size}x{self.meso_grid_size}"
+                       if self.meso_mode in MESO_MAP_MODES else ""))
+
         common = dict(
             highres_lo=highres_lo,
             highres_hi=highres_hi,
-            meso_lo=cond["meso"]["lo"],
-            meso_hi=cond["meso"]["hi"],
+            meso_lo=meso["lo"],
+            meso_hi=meso["hi"],
             static_lo=cond["static"]["lo"],
             static_hi=cond["static"]["hi"],
             T=self.T,
@@ -1018,6 +1526,10 @@ class S2TemporalDataModule(_DataModuleBase):
             meso_center_crop=self.meso_center_crop,
             meso_agg=self.meso_agg,
             meso_time_span=self.meso_time_span,
+            meso_mode=self.meso_mode,
+            meso_missing_value=self.meso_missing_value,
+            meso_grid_size=self.meso_grid_size,
+            meso_context_days=self.meso_context_days,
             dtype=self.dtype,
             resize=self.resize,
         )

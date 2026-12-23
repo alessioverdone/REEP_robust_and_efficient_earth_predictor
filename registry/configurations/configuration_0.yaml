@@ -78,6 +78,12 @@ condition:
   variables: [precipitation, sea_pressure, mean_temperature, min_temperature, max_temperature]
   test_splits: [iid, ood]     # extracted too, when data/raw/<split>_test_split exists
   extract_workers: 8
+  missing_value: -4.5         # missing cell of mesodynamic (sea_pressure); null = read the cells as they are
+  # raw series (python src/dataset/meso_series.py --no-mean): one value per day, train and val only
+  raw_grid_size: 80           # cells per side; 80 = the whole map
+  raw_grid_mode: crop         # crop: central cells untouched | pool: whole map, mean of blocks of cells
+  raw_dtype: float16          # the cubes store float16
+  # raw_series_dir is derived: ${paths.preprocessed_dir}/condition_raw_g<grid_size>_<grid_mode>
   model:
     name: S_Mamba             # S_Mamba | PatchMixer
     params:

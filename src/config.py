@@ -64,10 +64,31 @@ def _first_stage_down_ratio(first_stage: DictConfig) -> int:
     return 2 ** (len(first_stage.params.block_out_channels) - 1)
 
 
+def _meso_features(mode,
+                   channels,
+                   steps,
+                   grid):
+    """Values per frame of the weather given to the DiT (data.params.meso_features)."""
+    if mode == "days":
+        return channels * steps
+    if mode == "map":
+        return grid * grid * channels
+    if mode == "map_days":
+        return grid * grid * steps * channels
+    return channels
+
+
 _RESOLVERS = {
     "tuple": lambda *args: tuple(args),                 # accelerate.optimizer.params.betas
     "floordiv": lambda a, b: a // b,
     "sub": lambda a, b: a - b,                          # condition.n_context
+    # data.params.meso_features: values per frame of the weather given to the DiT
+    "meso_features": lambda mode, channels, steps, grid=10: _meso_features(mode,
+                                                                           channels,
+                                                                           steps,
+                                                                           grid),
+    # network_config.params.climate_embedder: the map modes need the map embedder
+    "climate_embedder": lambda mode: "map" if mode in ("map", "map_days") else "mlp",
     "first_stage_down_ratio": _first_stage_down_ratio,
 }
 for _name, _fn in _RESOLVERS.items():
@@ -369,6 +390,24 @@ class ConditionCfg:
     # EarthNet test splits extracted too, when data/raw/<split>_test_split/ exists
     test_splits: list[str] = field(default_factory=lambda: ["iid", "ood"])
     extract_workers: int = 8
+    # Value that marks a missing cell of mesodynamic (EarthNet2021: -4.5 in
+    # sea_pressure, never a real value of any variable). Such cells become
+    # missing: the frame series falls back to the mean of the whole map when
+    # all the central cells are missing, the raw series fills them with the
+    # mean of the map of the same day. null: cells read as they are.
+    missing_value: Optional[float] = -4.5
+
+    # Raw series (python src/dataset/meso_series.py --no-mean): no mean over the
+    # days of a frame, one value per day, on a raw_grid_size x raw_grid_size grid
+    # instead of the mean of the center_crop cells. Train and val only.
+    #   crop: the central raw_grid_size x raw_grid_size cells, untouched;
+    #   pool: the whole map, mean of blocks of cells (the side of the map, 80,
+    #         must be a multiple of raw_grid_size).
+    # raw_grid_size = 80 with either mode keeps every cell.
+    raw_grid_size: int = 80
+    raw_grid_mode: str = "crop"
+    raw_dtype: str = "float16"              # the cubes store float16: lossless with crop
+    raw_series_dir: str = "${paths.preprocessed_dir}/condition_raw_g${.raw_grid_size}_${.raw_grid_mode}"
 
     # --- model ---
     model: ConditionModelCfg = field(default_factory=SMambaCfg)
@@ -403,6 +442,60 @@ class ConditionCfg:
 
     MESO_AGGS: ClassVar[tuple[str, ...]] = ("last", "first", "mean", "sum")
     TEST_SPLITS: ClassVar[tuple[str, ...]] = ("iid", "ood", "extreme", "seasonal")
+    RAW_GRID_MODES: ClassVar[tuple[str, ...]] = ("crop", "pool")
+    RAW_DTYPES: ClassVar[tuple[str, ...]] = ("float16", "float32")
+
+
+# Spatial Condition Predictor (pre-test, src/scripts/run_spatial_condition_train.py):
+# the same forecast as the Condition Predictor, (n_predict, n_channels) frame
+# series, but from the RAW weather grid of the context days
+# (python src/dataset/meso_series.py --no-mean) instead of the context frame series.
+# Frames, grid and target come from the `condition` section: input = the first
+# n_context * steps_per_frame days of condition.raw_series_dir, target = the
+# frame series of condition.series_dir (condition.meso_agg), the Mamba target.
+
+@dataclass
+class SpatialConditionCfg:
+    # --- model: CNN per day -> temporal model over the days -> head ---
+    encoder_channels: list[int] = field(default_factory=lambda: [32, 64, 128])  # one stride-2 conv stage each
+    pooled_size: int = 4                    # the last feature map is pooled to this side, then flattened (keeps where)
+    d_model: int = 128
+    temporal: str = "mamba"                 # mamba | transformer
+    n_layers: int = 2
+    n_heads: int = 4                        # transformer only
+    d_state: int = 16                       # mamba only
+    d_conv: int = 4                         # mamba only, 2 to 4
+    expand: int = 2                         # mamba only
+    dropout: float = 0.1
+    # what is forecast: series = the frame series of the central cells (n_predict, C),
+    # the target of the Mamba Condition Predictor; map = the weather map of the
+    # target frames (n_predict, grid, grid, C) on the grid of the raw series, the
+    # DiT input of data.params.meso_mode=map (use condition.meso_agg=last, as the DiT)
+    target: str = "series"
+
+    # --- training (AdamW, ReduceLROnPlateau on val_loss) ---
+    batch_size: int = 16
+    num_workers: int = 4                    # the grids are read from disk (memory-mapped)
+    num_epochs: int = 50
+    lr: float = 3e-4
+    weight_decay: float = 1e-4
+    grad_clip_norm: float = 1.0
+    lr_scheduler_factor: float = 0.5
+    lr_scheduler_patience: int = 3
+    early_stopping_patience: int = 8        # 0 = off
+    early_stopping_min_delta: float = 0.0
+
+    # --- outputs: <outputs_dir>/<start timestamp>/ ---
+    outputs_dir: str = "${paths.outputs_dir}/spatial_condition"
+    save_checkpoints: bool = True
+    n_examples: int = 4
+    examples_every: int = 5
+    # evaluate on the same validation cubes the newest completed Mamba run
+    # (condition.outputs_dir) trained on this dataset with the same target
+    compare_with_condition: bool = True
+
+    TEMPORAL_MODELS: ClassVar[tuple[str, ...]] = ("mamba", "transformer")
+    TARGETS: ClassVar[tuple[str, ...]] = ("series", "map")
 
 
 # ============================================== DIFFUSION ==============================================
@@ -445,8 +538,15 @@ class DiTParams:
     # climate_var deve avere esattamente questa lunghezza temporale
     # (meso_time_span: all nel dataloader).
     image_time_length: int = "${data.params.T}"
-    # derivato: mesodynamic ha 5 variabili
-    climate_channel: int = "${data.params.meso_channels}"
+    # derivato: valori meteo per frame (data.params.meso_features: 5 variabili,
+    # x steps_per_frame giorni con meso_mode=days)
+    climate_channel: int = "${data.params.meso_features}"
+    # derived: embedder of the weather. mlp = ClimateEmbedder (one vector per
+    # frame); map = MapClimateEmbedder, a small CNN on the grid x grid weather
+    # map of every frame (data.params.meso_mode=map | map_days)
+    climate_embedder: str = "${climate_embedder:${data.params.meso_mode}}"
+    # derived: side of the weather map read by the map embedder
+    climate_grid: int = "${data.params.meso_grid_size}"
     # highresstatic ha 1 banda
     static_channel: int = 1
 
@@ -802,6 +902,35 @@ class DataParams:
     meso_agg: str = "last"
     # 'all' = 30 step (serve al DiT); 'future' = solo i 20 target
     meso_time_span: str = "all"
+    # What the DiT reads of the weather (reduce_meso_condition in
+    # src/dataset/dataloader_s2_dif.py), an ablation of the conditioning:
+    #   frame  one value per frame and variable, meso_agg (the historical input): (T, 5)
+    #   days   all the meso_steps_per_frame days of every frame, 2x2 cells: (T, 5 x 5)
+    #   zero   no weather, all zeros: (T, 5)
+    #   map    the whole 80x80 map pooled on meso_grid_size x meso_grid_size
+    #          cells, meso_agg per frame: (T, grid x grid x 5)
+    #   map_days  as map with every day of the frame: (T, grid x grid x 5 x 5)
+    meso_mode: str = "frame"
+    # Value marking a missing cell of mesodynamic (EarthNet2021: -4.5 in
+    # sea_pressure): such cells are ignored, a frame with all the central cells
+    # missing takes the mean of the whole map. null = the historical reading,
+    # -4.5 included. With it, or with meso_mode=days, the weather is normalized
+    # with its own min / max (meso_stats_*.json next to cond_stats.json).
+    meso_missing_value: Optional[float] = None
+    # derived: values per frame of meso_condition_image = the climate_channel of the DiT
+    # side of the weather map of meso_mode=map | map_days (80 / 10 = blocks of 8x8 cells, ~10 km)
+    meso_grid_size: int = 10
+    # Where the weather of the target frames comes from (src/model/weather_predictor.py):
+    #   oracle     the observed weather (the default, the historical behaviour)
+    #   predicted  forecast on the fly by a frozen predictor from the context, which
+    #              stays observed: the Mamba Condition Predictor with meso_mode=frame,
+    #              the map predictor (spatial_condition.target=map) with meso_mode=map.
+    # Command line: --weather-oracle | --weather-predicted [RUN].
+    meso_source: str = "oracle"
+    # predicted only: a run folder, a best.pt, or latest = the newest completed run
+    # that fits the DiT (same dataset, frames, meso_agg, cells / grid, missing value)
+    meso_predictor: str = "latest"
+    meso_features: int = "${meso_features:${.meso_mode},${.meso_channels},${.meso_steps_per_frame},${.meso_grid_size}}"
 
     # dataloader
     batch_size: int = 8
@@ -963,6 +1092,7 @@ class TrainCfg:
     preprocessing: PreprocessingCfg = field(default_factory=PreprocessingCfg)
     autoencoder: AutoencoderCfg = field(default_factory=AutoencoderCfg)
     condition: ConditionCfg = field(default_factory=ConditionCfg)
+    spatial_condition: SpatialConditionCfg = field(default_factory=SpatialConditionCfg)
     diffusion: DiffusionCfg = field(default_factory=DiffusionCfg)
     data: DataCfg = field(default_factory=DataCfg)
     accelerate: AccelerateCfg = field(default_factory=AccelerateCfg)
@@ -1236,6 +1366,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow_tf32", action=argparse.BooleanOptionalAction, default=None,
         help="TF32 sulle GPU Ampere: piu' veloce, meno preciso "
              f"(default: {RunCfg.allow_tf32})")
+    weather = parser.add_mutually_exclusive_group()
+    weather.add_argument(
+        "--weather-oracle", dest="weather_oracle", action="store_true", default=None,
+        help="phase 2: the DiT reads the observed weather of the target frames "
+             "(data.params.meso_source=oracle, the default)")
+    weather.add_argument(
+        "--weather-predicted", dest="weather_predicted", nargs="?", const="latest", default=None,
+        metavar="RUN",
+        help="phase 2: the weather of the target frames is forecast on the fly by a frozen "
+             "predictor (data.params.meso_source=predicted): the Mamba Condition Predictor "
+             "with meso_mode=frame, the map predictor with meso_mode=map. RUN = a run folder "
+             "or a best.pt (default: latest, the newest run that fits the DiT)")
     parser.add_argument(
         "--set", nargs="*", default=None, metavar="CHIAVE=VALORE",
         help="override del config in notazione dotlist, applicati DOPO i yaml "
@@ -1248,6 +1390,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--local_rank", type=int, default=-1,
                         help=argparse.SUPPRESS)
     return parser
+
+
+def weather_overrides(oracle: Optional[bool],
+                      predicted: Optional[str]) -> list[str]:
+    """The --set values of --weather-oracle / --weather-predicted [RUN] (none if not passed)."""
+    if predicted is not None:
+        return ["data.params.meso_source=predicted",
+                f"data.params.meso_predictor={predicted}"]
+    if oracle:
+        return ["data.params.meso_source=oracle"]
+    return []
 
 
 def check_run_args(cfg: TrainCfg) -> None:
@@ -1305,6 +1458,13 @@ def config_from_cli(argv: Optional[list[str]] = None,
         args.cfgdir = [str(resolve_config_path(path).resolve()) for path in args.cfgdir]
     use_project_dir()
 
+    # --weather-oracle / --weather-predicted are shortcuts for data.params.meso_source
+    # (and meso_predictor): applied as the first --set values, so an explicit --set wins
+    weather = weather_overrides(getattr(args, "weather_oracle", None),
+                                getattr(args, "weather_predicted", None))
+    if weather:
+        args.set = weather + list(args.set or [])
+
     cfg = config_from_args(args)
     check_run_args(cfg)
     return cfg
@@ -1330,8 +1490,15 @@ def validate_config(cfg: TrainCfg) -> None:
         "diffusion.save_best_by": DiffusionCfg.SAVE_BEST_BY,
         "data.params.meso_agg": ("last", "first", "mean", "sum"),
         "data.params.meso_time_span": ("all", "future"),
+        "data.params.meso_mode": ("frame", "days", "zero", "map", "map_days"),
+        "data.params.meso_source": ("oracle", "predicted"),
+        "diffusion.network_config.params.climate_embedder": ("mlp", "map"),
         _CONDITION_MODEL_KEY: tuple(CONDITION_MODEL_SCHEMAS),
         "condition.meso_agg": ConditionCfg.MESO_AGGS,
+        "condition.raw_grid_mode": ConditionCfg.RAW_GRID_MODES,
+        "condition.raw_dtype": ConditionCfg.RAW_DTYPES,
+        "spatial_condition.temporal": SpatialConditionCfg.TEMPORAL_MODELS,
+        "spatial_condition.target": SpatialConditionCfg.TARGETS,
     }
     if cfg.condition.model.name == "S_Mamba":
         choices["condition.model.params.activation"] = ("gelu", "relu")
@@ -1339,6 +1506,14 @@ def validate_config(cfg: TrainCfg) -> None:
         value = OmegaConf.select(cfg, key)
         if value not in allowed:
             errors.append(f"{key}={value!r} non ammesso, valori possibili: {allowed}")
+
+    if data.meso_source == "predicted":
+        if data.meso_mode not in ("frame", "map"):
+            errors.append(f"data.params.meso_source=predicted needs meso_mode frame (Mamba predictor) "
+                          f"or map (map predictor), not {data.meso_mode!r}")
+        if data.meso_time_span != "all":
+            errors.append("data.params.meso_source=predicted needs meso_time_span=all "
+                          "(the predictor reads the context frames)")
 
     # Parametri derivati fissati a mano (nel yaml o con --set): devono
     # coincidere con la loro sorgente.
@@ -1348,7 +1523,14 @@ def validate_config(cfg: TrainCfg) -> None:
         "diffusion.network_config.params.input_size": data.resize // dit.vae_down_ratio,
         "diffusion.network_config.params.noise_image_num": data.noise_image_num,
         "diffusion.network_config.params.image_time_length": data.T,
-        "diffusion.network_config.params.climate_channel": data.meso_channels,
+        "diffusion.network_config.params.climate_channel": data.meso_features,
+        "data.params.meso_features": _meso_features(data.meso_mode,
+                                                    data.meso_channels,
+                                                    data.meso_steps_per_frame,
+                                                    data.meso_grid_size),
+        "diffusion.network_config.params.climate_embedder": ("map" if data.meso_mode in ("map", "map_days")
+                                                             else "mlp"),
+        "diffusion.network_config.params.climate_grid": data.meso_grid_size,
         "diffusion.loss_fn_config.params.noise_image_num": data.noise_image_num,
         "diffusion.first_stage_config.params.in_channels": data.n_channels,
         "autoencoder.image_size": data.resize,
@@ -1390,7 +1572,7 @@ def validate_config(cfg: TrainCfg) -> None:
     if cond.model.name == "PatchMixer" and cond.model.params.patch_len > cond.n_context:
         errors.append(f"condition.model.params.patch_len={cond.model.params.patch_len} is longer "
                       f"than the context (condition.n_context={cond.n_context} frames)")
-    for key in ("batch_size", "num_epochs", "extract_workers"):
+    for key in ("batch_size", "num_epochs", "extract_workers", "raw_grid_size"):
         if cond[key] < 1:
             errors.append(f"condition.{key} must be >= 1")
     if cond.lr <= 0:
@@ -1399,6 +1581,21 @@ def validate_config(cfg: TrainCfg) -> None:
                 "n_examples", "examples_every", "weight_decay", "grad_clip_norm"):
         if cond[key] < 0:
             errors.append(f"condition.{key} must be >= 0")
+
+    spatial = cfg.spatial_condition
+    for key in ("pooled_size", "d_model", "n_layers", "n_heads", "batch_size", "num_epochs"):
+        if spatial[key] < 1:
+            errors.append(f"spatial_condition.{key} must be >= 1")
+    if not spatial.encoder_channels or min(spatial.encoder_channels) < 1:
+        errors.append("spatial_condition.encoder_channels must hold at least one width >= 1")
+    if spatial.temporal == "mamba" and not 2 <= spatial.d_conv <= 4:
+        errors.append(f"spatial_condition.d_conv={spatial.d_conv} must be between 2 and 4 "
+                      f"(causal-conv1d kernel of mamba_ssm)")
+    if spatial.temporal == "transformer" and spatial.d_model % spatial.n_heads:
+        errors.append(f"spatial_condition.d_model={spatial.d_model} must be a multiple of "
+                      f"n_heads={spatial.n_heads}")
+    if spatial.lr <= 0:
+        errors.append("spatial_condition.lr must be > 0")
 
     pre = cfg.preprocessing
     if pre.limit < 0:

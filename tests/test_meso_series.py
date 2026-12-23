@@ -142,7 +142,172 @@ def test_a_frame_without_days_is_missing_whatever_the_aggregation():
     md[:, :, 1, 10:15] = np.nan                      # sea pressure: all the days of frame 2
     for agg in ("mean", "last", "first", "sum"):
         meso_series._init_worker({"n_channels": 5, "T": 30, "steps_per_frame": 5,
-                                  "center_crop": 2, "meso_agg": agg})
+                                  "center_crop": 2, "meso_agg": agg, "missing_value": -4.5})
         series = meso_series._reduce(md, 30, "test")
         assert np.isnan(series[2, 1]), agg
         assert np.isfinite(np.delete(series.reshape(-1), 2 * 5 + 1)).all(), agg
+
+
+def test_missing_value_cells_fall_back_to_the_whole_map():
+    """-4.5 is a missing cell: the central cells all missing -> the mean of the rest of the map."""
+    md = weather(150,
+                 seed=0)
+    md[39:41, 39:41, 1, :] = -4.5                   # sea pressure: the 2x2 central cells, every day
+    md[0, 0, 1, :] = -4.5                           # and a cell far away
+    meso_series._init_worker({"n_channels": 5,
+                              "T": 30,
+                              "steps_per_frame": 5,
+                              "center_crop": 2,
+                              "meso_agg": "mean",
+                              "missing_value": -4.5})
+    series = meso_series._reduce(md,
+                                 30,
+                                 "test")
+    valid = np.ones((80, 80), dtype=bool)
+    valid[39:41, 39:41] = valid[0, 0] = False
+    expected = md[valid][:, 1, :].mean(axis=0).reshape(30, 5).mean(axis=1)
+    np.testing.assert_allclose(series[:, 1],
+                               expected,
+                               rtol=1e-5)
+    assert (series[:, 1] > 1000).all()
+    meso_series._init_worker({"missing_value": None})
+    assert (meso_series._reduce(md,
+                                30,
+                                "test")[:, 1] == -4.5).all()
+
+
+# ================================ raw series (--no-mean) ================================
+
+@pytest.fixture(scope="module")
+def extracted_raw(earthnet):
+    cfg = make_cfg(earthnet,
+                   "condition.raw_grid_size=80",
+                   "condition.raw_grid_mode=crop",
+                   "condition.raw_dtype=float32")
+    return cfg, meso_series.build_raw_series(cfg,
+                                             overwrite=True)
+
+
+def test_raw_series_keep_every_day_and_cell(extracted_raw):
+    cfg, info = extracted_raw
+    assert {split: entry["cubes"] for split, entry in info["splits"].items()} == {"train": 4, "val": 2}
+    raw_dir = Path(cfg.data.params.data_root)
+    for split in ("train", "val"):
+        series, cubes = meso_series.load_raw_split(cfg,
+                                                   split)
+        assert series.shape == (len(cubes), 150, 80, 80, 5) and series.dtype == np.float32
+        for values, name in zip(series, cubes):
+            with np.load(raw_dir / name) as z:
+                np.testing.assert_array_equal(values,
+                                              z["mesodynamic"].transpose(3, 0, 1, 2))
+
+
+def test_raw_series_give_back_the_frame_series(extracted_raw, extracted):
+    """2x2 central cells and mean of every 5 days of the raw series = the frame series."""
+    cfg, _ = extracted_raw
+    raw, raw_cubes = meso_series.load_raw_split(cfg,
+                                                "train")
+    frames, frame_cubes = meso_series.load_split(extracted[0],
+                                                 "train")
+    assert raw_cubes == frame_cubes
+    center = np.asarray(raw[:, :, 39:41, 39:41, :]).mean(axis=(2, 3))         # (cubes, 150, 5)
+    np.testing.assert_allclose(center.reshape(len(raw), 30, 5, 5).mean(axis=2),
+                               frames,
+                               rtol=1e-5)
+
+
+def test_raw_stats_are_the_min_max_of_the_train_cubes(extracted_raw):
+    cfg, _ = extracted_raw
+    stats = json.loads((meso_series.raw_series_dir(cfg) / "stats.json").read_text())
+    train, _ = meso_series.load_raw_split(cfg,
+                                          "train")
+    np.testing.assert_allclose(stats["lo"],
+                               train.min(axis=(0, 1, 2, 3)))
+    np.testing.assert_allclose(stats["hi"],
+                               train.max(axis=(0, 1, 2, 3)))
+
+
+def test_raw_series_folder_follows_the_grid(earthnet):
+    cfg = make_cfg(earthnet,
+                   "condition.raw_grid_size=10",
+                   "condition.raw_grid_mode=pool")
+    assert meso_series.raw_series_dir(cfg).name == "condition_raw_g10_pool"
+
+
+def test_reduce_grid_crop_and_pool():
+    md = weather(150,
+                 seed=0)
+    crop = meso_series.reduce_grid(md,
+                                   150,
+                                   5,
+                                   16,
+                                   "crop")
+    assert crop.shape == (150, 16, 16, 5)
+    np.testing.assert_array_equal(crop,
+                                  md[32:48, 32:48].transpose(3, 0, 1, 2))
+    pool = meso_series.reduce_grid(md,
+                                   150,
+                                   5,
+                                   10,
+                                   "pool")
+    assert pool.shape == (150, 10, 10, 5)
+    np.testing.assert_allclose(pool[:, 2, 3],
+                               md[16:24, 24:32].mean(axis=(0, 1)).T,
+                               rtol=1e-6)
+    with pytest.raises(ValueError, match="divide"):
+        meso_series.reduce_grid(md,
+                                150,
+                                5,
+                                7,
+                                "pool")
+
+
+def test_reduce_grid_fills_missing_cells_with_the_map_mean():
+    md = weather(150,
+                 seed=0)
+    md[40, 40, 1, 3] = -4.5                         # inside the 4x4 central crop, one day
+    crop = meso_series.reduce_grid(md,
+                                   150,
+                                   5,
+                                   4,
+                                   "crop",
+                                   missing_value=-4.5)
+    valid = np.ones((80, 80), dtype=bool)
+    valid[40, 40] = False
+    np.testing.assert_allclose(crop[3, 2, 2, 1],
+                               md[valid][:, 1, 3].mean(),
+                               rtol=1e-4)
+    np.testing.assert_array_equal(np.delete(crop.reshape(-1), np.ravel_multi_index((3, 2, 2, 1), crop.shape)),
+                                  np.delete(md[38:42, 38:42].transpose(3, 0, 1, 2).reshape(-1),
+                                            np.ravel_multi_index((3, 2, 2, 1), crop.shape)))
+
+
+def test_raw_cubes_left_out_are_not_written(tmp_path):
+    """A cube with a missing value is left out and the file keeps only the others, in order."""
+    good = weather(150,
+                   seed=0)
+    bad = good.copy()
+    bad[:, :, 2, 7] = np.nan                        # the whole map of a day: nothing to fill it with
+    files = []
+    for name, md in (("a.npz", good), ("b.npz", bad), ("c.npz", good + 1)):
+        np.savez(tmp_path / name,
+                 mesodynamic=md)
+        files.append(tmp_path / name)
+    params = {"n_days": 150,
+              "n_channels": 5,
+              "grid_size": 4,
+              "grid_mode": "crop",
+              "dtype": "float32",
+              "missing_value": None}
+    state = meso_series._write_raw_split(tmp_path,
+                                         "train",
+                                         files,
+                                         ["a", "b", "c"],
+                                         params,
+                                         workers=1)
+    assert state["names"] == ["a", "c"] and set(state["left_out"]) == {"b"}
+    written = np.load(tmp_path / "train.npy")
+    assert written.shape == (2, 150, 4, 4, 5)
+    np.testing.assert_array_equal(written[1],
+                                  written[0] + 1)
+    assert not (tmp_path / "train.tmp.npy").exists()

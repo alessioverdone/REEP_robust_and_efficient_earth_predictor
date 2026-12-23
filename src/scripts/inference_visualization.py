@@ -76,9 +76,11 @@ from torch.utils.data import DataLoader
 
 from src.config import (PathsCfg, load_saved_config, project_path, use_project_dir,
                         validate_config)
-from src.dataset.dataloader_s2_dif import S2DiffusionCubeDataset, load_highres_stats
+from src.dataset.dataloader_s2_dif import (S2DiffusionCubeDataset, load_highres_stats, load_meso_stats,
+                                           meso_stats_path, uses_meso_stats)
 from src.dataset.dataset_info import load_dataset_info, split_files
 from src.model.autoencoder_utils import get_vae
+from src.model.weather_predictor import attach_weather_predictor, build_weather_predictor, needs_context_days
 from src.training.run_outputs import write_json
 
 log = logging.getLogger("inference_visualization")
@@ -568,6 +570,37 @@ def load_condition_stats(params) -> dict:
     return stats
 
 
+def eval_meso_stats(cfg) -> Dict:
+    """{"lo", "hi"} with which the DiT of the run normalizes the weather (as in its training)."""
+    p = cfg.data.params
+    meso = load_condition_stats(p)["meso"]
+    if uses_meso_stats(p.meso_mode,
+                       p.meso_missing_value):
+        # the weather statistics written by the training of this meso_mode
+        meso = load_meso_stats(meso_stats_path(p.cond_stats_json,
+                                               p.meso_mode,
+                                               p.meso_agg,
+                                               p.meso_missing_value,
+                                               p.get("meso_grid_size", 10)),
+                               p.meso_mode,
+                               p.meso_missing_value)["meso"]
+    return meso
+
+
+def attach_eval_weather(cfg, bundle: "DitBundle", device: torch.device) -> None:
+    """
+    data.params.meso_source of cfg on the conditioner of the bundle: the frozen
+    predictor (predicted) or nothing (oracle, the observed weather). With other
+    windows than the predictor's (extreme, seasonal) it stops with the reason.
+    """
+    p = cfg.data.params
+    predictor = None
+    if p.meso_source == "predicted":
+        meso = eval_meso_stats(cfg)
+        predictor = build_weather_predictor(cfg, meso["lo"], meso["hi"], device)
+    attach_weather_predictor(bundle.conditioner, predictor)
+
+
 def build_eval_dataset(cfg, files: Sequence[Path], n_context: int, n_target: int) -> S2DiffusionCubeDataset:
     """
     Stesso dataset del training, con le stesse statistiche di normalizzazione, ma
@@ -578,12 +611,13 @@ def build_eval_dataset(cfg, files: Sequence[Path], n_context: int, n_target: int
     highres_lo, highres_hi = load_highres_stats(p.stats_json, time_key=p.stats_time_key,
                                                 n_bands=p.n_channels)
     cond = load_condition_stats(p)
+    meso = eval_meso_stats(cfg)
     return S2DiffusionCubeDataset(
         files=list(files),
         highres_lo=highres_lo,
         highres_hi=highres_hi,
-        meso_lo=cond["meso"]["lo"],
-        meso_hi=cond["meso"]["hi"],
+        meso_lo=meso["lo"],
+        meso_hi=meso["hi"],
         static_lo=cond["static"]["lo"],
         static_hi=cond["static"]["hi"],
         T=n_context + n_target,
@@ -596,6 +630,10 @@ def build_eval_dataset(cfg, files: Sequence[Path], n_context: int, n_target: int
         meso_time_span="all",
         do_hflip=False,
         return_paths=True,
+        meso_mode=p.meso_mode,
+        meso_missing_value=p.meso_missing_value,
+        meso_grid_size=p.get("meso_grid_size", 10),
+        meso_context_days=needs_context_days(p.meso_source, p.meso_mode),
         dtype=p.dtype,
         resize=p.resize,
     )
@@ -1005,6 +1043,7 @@ def main() -> None:
         if args.type == "dit":
             from src.model import diffusion_utils as du
             du.check_data_model_alignment(dataset[0], split_cfg.diffusion, bundle.first_stage_info)
+            attach_eval_weather(split_cfg, bundle, device)
             captured = run_inference_dit(loader, bundle, device, n_target)
             n_frames = n_target
         else:

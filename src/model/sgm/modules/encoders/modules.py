@@ -162,6 +162,12 @@ class GeneralConditioner(nn.Module):
     def forward(
         self, batch: Dict, force_zero_embeddings: Optional[List] = None
     ) -> Dict:
+        # Predicted weather (data.params.meso_source=predicted): a frozen predictor,
+        # set by src/model/weather_predictor.py:attach_weather_predictor, replaces the
+        # weather of the target frames before the embedders. None = observed weather.
+        batch_transform = getattr(self, "batch_transform", None)
+        if batch_transform is not None:
+            batch = batch_transform(batch)
         output = dict()
         if force_zero_embeddings is None:
             force_zero_embeddings = []

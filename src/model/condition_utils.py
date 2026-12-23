@@ -91,6 +91,7 @@ def series_contract(cfg: TrainCfg, lo: np.ndarray, hi: np.ndarray) -> dict:
             "T": cond.T,
             "steps_per_frame": cond.steps_per_frame,
             "center_crop": cond.center_crop,
+            "missing_value": cond.missing_value,
             "variables": variable_names(cfg),
             "lo": [float(v) for v in lo],
             "hi": [float(v) for v in hi]}

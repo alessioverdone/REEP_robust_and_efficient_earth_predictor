@@ -127,6 +127,48 @@ python src/scripts/run_condition_train.py --project_name mamba_v1
 python src/scripts/evaluate_condition.py --model latest --split iid ood   # alla fine, una volta sola
 ```
 
+**Raw series (`--no-mean`).** `python src/dataset/meso_series.py --no-mean` extracts
+the weather without the two means: one value per day (150 days) on a grid of
+`condition.raw_grid_size` cells per side (80 = the whole map), train and val only.
+`raw_grid_mode: crop` keeps the central cells untouched, `pool` covers the whole
+map with the mean of blocks of cells. Output in
+`data/preprocessed/<name>/condition_raw_g<size>_<mode>/`: `<split>.npy` of shape
+(cubes, 150, size, size, 5), not normalized, written one cube at a time;
+`<split>_cubes.txt`; `stats.json` (train min / max); `series.json`. Read it with
+`load_raw_split` (memory-mapped). Full grid in float16: 9.6 MB per cube (about 5.8 GB
+for the train and val of `n1000_s0`). The Mamba training does not read these series yet.
+
+**Spatial Condition Predictor (pre-test).** A second predictor that reads the raw grid
+instead of the frame series: a CNN encodes the grid of every context day (50 days), a
+Mamba or Transformer (`spatial_condition.temporal`) runs over the days, and a head gives
+the same target as the Mamba Condition Predictor, the (20, 5) frame series of
+`condition.meso_agg`, with the same normalization, metrics and baselines. At the end it
+also evaluates the newest Mamba run on the same validation cubes. The existing condition
+phase is not touched. Settings in the `spatial_condition` section of `src/config.py`.
+
+```bash
+python src/dataset/meso_series.py --no-mean --set condition.raw_grid_size=10 condition.raw_grid_mode=pool
+python src/scripts/run_spatial_condition_train.py --set condition.raw_grid_size=10 condition.raw_grid_mode=pool
+```
+
+The `condition.raw_*` values must match the extraction. Runs go to
+`registry/outputs/spatial_condition/<timestamp>/`; `results/statistics/metrics_val.json`
+holds the model, the baselines and `mamba_condition`.
+
+**Map predictor** (`spatial_condition.target=map`). The same model forecasts the weather
+MAP of the target frames, `(20, grid, grid, 5)`, instead of the central series: the input
+the DiT reads with `data.params.meso_mode=map` (same pooled grid, same missing cells,
+`condition.meso_agg=last` as the DiT). The head corrects the mean map of the context days;
+input and target are normalized with the min / max of the raw train series. Metrics and
+baselines (persistence, context mean) are computed on every cell of every cube; there is no
+comparison with the Mamba run (it forecasts the central cells only). Only the raw series are
+needed.
+
+```bash
+python src/scripts/run_spatial_condition_train.py --project_name map_predictor \
+    --set condition.raw_grid_size=10 condition.raw_grid_mode=pool spatial_condition.target=map condition.meso_agg=last
+```
+
 **Dal cubo alla serie.** In un cubo il meteo (`mesodynamic`) è una griglia di
 80×80 celle da 1,28 km, con 5 variabili (pioggia, pressione, temperatura media,
 minima e massima) e un valore al giorno. `src/dataset/meso_series.py` lo riduce a
@@ -318,6 +360,169 @@ python src/scripts/inference_visualization.py --type dit --model latest --split 
 (a partial evaluation, `--subset N` or `--max-cubes N`, gets a `_subsetN` / `_firstN` suffix
 so that it does not overwrite the one of the whole split); `inference_visualization.py`
 writes the figures into `<run>/results/predictions/`.
+
+#### Weather ablation of the conditioning (E0, E1, E2)
+
+How much weather the DiT reads, with the real (observed) weather: two keys of
+`data.params`, the historical input stays the default.
+
+| config key | values |
+|---|---|
+| `data.params.meso_mode` | `frame` (default): one value per frame and variable, `meso_agg`, `(30, 5)` · `days`: all the 5 days of every frame, `(30, 25)` · `zero`: no weather, `(30, 5)` of zeros |
+| `data.params.meso_missing_value` | `null` (default): the cells are read as they are · `-4.5`: the EarthNet fill value of `sea_pressure` is a missing cell, and a frame with the 2x2 central cells missing takes the mean of the whole map |
+
+`climate_channel` of the DiT follows (`data.params.meso_features`, derived). With
+`meso_mode=days` or a `meso_missing_value` the weather is normalized with its own
+min / max, computed on the train split at the first run and kept in
+`<preprocessed_dir>/meso_stats_<mode>_mv<value>.json` (`cond_stats.json` is not touched).
+
+```bash
+accelerate launch src/scripts/run_diffusion_train.py --project_name meso_E0_zero \
+    --set data.params.meso_mode=zero
+accelerate launch src/scripts/run_diffusion_train.py --project_name meso_E1_frame \
+    --set data.params.meso_missing_value=-4.5
+accelerate launch src/scripts/run_diffusion_train.py --project_name meso_E2_days \
+    --set data.params.meso_mode=days data.params.meso_missing_value=-4.5
+```
+
+Same budget for the three (`accelerate.num_train_epochs`, `run.seed`, dataset):
+the models differ only in the first layer of the climate MLP (5 or 25 inputs).
+A larger conditioning model (a map embedder) gets up to +20% epochs.
+
+#### Weather map (E3, E4)
+
+Two more values of `data.params.meso_mode` give the DiT the whole weather map
+instead of the 2x2 central cells: the 80x80 map pooled on
+`data.params.meso_grid_size` x `meso_grid_size` cells (default 10, blocks of
+8x8 cells, about 10 km), a missing block filled with the mean of the whole map.
+
+| `meso_mode` | per frame |
+|---|---|
+| `map` | `meso_agg` of the frame, `(10, 10, 5)`, flattened to 500 values |
+| `map_days` | every day of the frame, `(10, 10, 5 days, 5)`, flattened to 2500 values |
+
+The DiT reads them with `MapClimateEmbedder` (`network_config.params.climate_embedder=map`,
+derived from the mode): per frame 3 conv 3x3 (10 -> 5 -> 3), flatten, linear to
+`hidden_size`, temporal positional encoding and an MLP; the output is the same
+512 vector per frame of the historical embedder. The horizontal flip of the
+training flips the weather map with the image. Statistics in
+`meso_stats_map_g<grid>_<agg>_mv<value>.json` / `meso_stats_map_days_g<grid>_mv<value>.json`.
+
+```bash
+COMMON="accelerate.num_train_epochs=120 test_eval.splits=[iid,ood] accelerate.checkpoints_total_limit=1 accelerate.checkpointing_steps_list=[]"
+accelerate launch src/scripts/run_diffusion_train.py --project_name meso_E3_map \
+    --set data.params.meso_mode=map data.params.meso_missing_value=-4.5 $COMMON
+accelerate launch src/scripts/run_diffusion_train.py --project_name meso_E4_map_days \
+    --set data.params.meso_mode=map_days data.params.meso_missing_value=-4.5 $COMMON
+```
+
+120 epochs = +20% over E0-E2 (the map embedder has ~1.1 M parameters instead of
+0.27 M). `COMMON` also keeps the disk small: test only on iid / ood (their merged
+cache exists), only `best/` and the last `checkpoint-<step>` kept.
+
+Results and findings of E0-E4 (and of the weather predictors):
+[`docs/weather_conditioning_experiments.md`](docs/weather_conditioning_experiments.md).
+
+#### Full training set: historical conditioning vs weather map
+
+The same comparison on all the training cubes. Preprocessing with
+`preprocessing.limit=0` (dataset `n0_s0`) and a VAE trained on it
+(`pretrained_path: latest` picks it). No code change, only the weather keys:
+
+```bash
+export PYTHONPATH=$PWD
+# historical conditioning: 2x2 central cells, one value per frame (defaults)
+accelerate launch src/scripts/run_diffusion_train.py --project_name full_frame
+# weather map (E3): whole map pooled 10x10, -4.5 treated as missing
+accelerate launch src/scripts/run_diffusion_train.py --project_name full_E3_map \
+    --set data.params.meso_mode=map data.params.meso_missing_value=-4.5
+```
+
+Same dataset, seed and budget for both; optionally +20% epochs for E3
+(`accelerate.num_train_epochs`). Use `meso_mode=map_days` for E4. Training time and
+GPU memory are the same as the historical conditioning; the weather statistics of
+the map are computed on the train split at the first run (a few minutes, once).
+The historical run differs in two things, the map and the -4.5 fix: to measure the
+map alone, add `data.params.meso_missing_value=-4.5` to the first run (= E1).
+
+#### Observed or predicted weather: `--weather-oracle` / `--weather-predicted`
+
+By default the DiT reads the observed weather of the target frames (oracle, the
+EarthNet2021 protocol). With `--weather-predicted` a frozen predictor forecasts the
+weather of the 20 target frames from the 10 context frames, on the fly in every batch
+(training, validation, test), in front of the conditioner: nothing is written to disk,
+the context stays observed. The predictor follows `meso_mode`:
+
+| DiT | predictor | train it with |
+|---|---|---|
+| `meso_mode=frame` (2x2 cells) | Mamba Condition Predictor | `run_condition_train.py --set condition.meso_agg=last` |
+| `meso_mode=map` (10x10 map) | map predictor (CNN + Mamba) | `run_spatial_condition_train.py --set spatial_condition.target=map condition.raw_grid_size=10 condition.raw_grid_mode=pool ...` |
+
+The predictor must fit the DiT (same dataset, `meso_agg`, frames, cells or grid,
+`missing_value`); `latest` (the default) picks the newest run that fits, or give a
+run folder or a `best.pt`. The DiT uses `meso_agg=last`, so the predictor must be
+trained with `last` too.
+
+```bash
+export PYTHONPATH=$PWD
+# predictors (once per dataset)
+python -m src.scripts.run_condition_train --project_name mamba_last \
+    --set condition.meso_agg=last condition.model.params.use_norm=false
+python src/dataset/meso_series.py --no-mean --set condition.raw_grid_size=10 condition.raw_grid_mode=pool
+python -m src.scripts.run_spatial_condition_train --project_name map_predictor \
+    --set spatial_condition.target=map condition.meso_agg=last \
+    condition.raw_grid_size=10 condition.raw_grid_mode=pool
+# DiT, classic path: 2x2 weather predicted by Mamba
+accelerate launch src/scripts/run_diffusion_train.py --project_name frame_pred \
+    --weather-predicted --set data.params.meso_missing_value=-4.5
+# DiT, spatial path: 10x10 map predicted by the map predictor
+accelerate launch src/scripts/run_diffusion_train.py --project_name map_pred \
+    --weather-predicted --set data.params.meso_mode=map data.params.meso_missing_value=-4.5
+# a given predictor run
+accelerate launch src/scripts/run_diffusion_train.py --weather-predicted registry/outputs/condition/<run> ...
+```
+
+`--weather-predicted` is a shortcut for `data.params.meso_source=predicted` (and
+`data.params.meso_predictor`). The predictor is frozen and outside the DiT
+checkpoint; the training cost is one forward of a small model per batch.
+
+Test an oracle-trained DiT with predicted weather (or the opposite) without training
+again; the results get the suffix `_weather_<source>` and do not overwrite the others:
+
+```bash
+python -m src.scripts.evaluate_ens --model registry/outputs/diffusion/<run> --split iid ood \
+    --weather predicted [--weather-predictor <predictor run>]
+```
+
+Caveat: without k-fold, the predictor has seen the training cubes, so during the DiT
+training the predicted weather is in-sample (more accurate than on the test cubes).
+Validation and test cubes are out-of-sample. The windows of extreme/seasonal differ
+from the predictor's: those splits are refused with predicted weather.
+
+#### Plan for the full training set (big machine)
+
+Dataset `n0_s0` (`preprocessing.limit=0`) and its VAE, as for the historical runs.
+The 2x2 oracle results on the full set already exist; the new runs are:
+
+| run | DiT weather | source | command (after `export PYTHONPATH=$PWD`) |
+|---|---|---|---|
+| F-map-oracle | 10x10 map (E3) | observed | `accelerate launch src/scripts/run_diffusion_train.py --project_name full_map_oracle --set data.params.meso_mode=map data.params.meso_missing_value=-4.5` |
+| F-frame-pred | 2x2 (E1) | Mamba | `accelerate launch src/scripts/run_diffusion_train.py --project_name full_frame_pred --weather-predicted --set data.params.meso_missing_value=-4.5` |
+| F-map-pred | 10x10 map (E3) | map predictor | `accelerate launch src/scripts/run_diffusion_train.py --project_name full_map_pred --weather-predicted --set data.params.meso_mode=map data.params.meso_missing_value=-4.5` |
+
+Steps:
+
+1. Predictors on `n0_s0` first (the predicted runs refuse predictors of another
+   dataset): the Mamba (`condition.meso_agg=last`, `use_norm=false`), the raw series
+   extraction and the map predictor, with the commands above.
+2. The three DiT runs, same seed and budget as the historical full runs, +20% epochs
+   for the map runs (`accelerate.num_train_epochs`).
+3. Without training: F-map-oracle tested with the predicted map
+   (`evaluate_ens --weather predicted`).
+4. Optional, to isolate the map from the -4.5 fix: a 2x2 oracle run with
+   `data.params.meso_missing_value=-4.5` (= E1 on the full set). The historical 2x2 run
+   cannot be tested with predicted weather as it is: it reads `sea_pressure` without the
+   -4.5 fix, and the predictors are trained with it.
 
 ---
 

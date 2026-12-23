@@ -205,6 +205,62 @@ class ClimateEmbedder(nn.Module):
         return x
 
 
+class MapClimateEmbedder(nn.Module):
+    """
+    Weather map of every frame -> one hidden_size vector per frame, as
+    ClimateEmbedder (data.params.meso_mode=map | map_days).
+    Input (b, t, grid * grid * k), flattened (row, column, k) by the dataloader:
+    k = variables (map) or days x variables (map_days). Per frame: 3 conv 3x3
+    on the (k, grid, grid) map (the last two with stride 2, 10 -> 5 -> 3), the
+    features flattened (where the weather is stays known: the target is the
+    central cell) and projected to hidden_size; then the temporal positional
+    encoding over the frames and an MLP, as in ClimateEmbedder.
+    """
+    def __init__(self,
+                 in_features,
+                 hidden_size,
+                 length,
+                 grid_size,
+                 width=64):
+        super().__init__()
+        if in_features % (grid_size * grid_size):
+            raise ValueError(f"climate_channel={in_features} is not a multiple of "
+                             f"climate_grid^2={grid_size * grid_size}")
+        self.grid_size = grid_size
+        self.map_channels = in_features // (grid_size * grid_size)
+        self.cnn = nn.Sequential(
+            nn.Conv2d(self.map_channels, width, kernel_size=3, padding=1),
+            nn.SiLU(),
+            nn.Conv2d(width, 2 * width, kernel_size=3, stride=2, padding=1),
+            nn.SiLU(),
+            nn.Conv2d(2 * width, 2 * width, kernel_size=3, stride=2, padding=1),
+            nn.SiLU(),
+        )
+        side = grid_size
+        for _ in range(2):
+            side = (side - 1) // 2 + 1
+        self.proj = nn.Linear(2 * width * side * side, hidden_size, bias=True)
+        self.input_pos_encoder = PositionalEncoding(
+            hidden_size,
+            dropout=0.,
+            max_len=length,
+        )
+        self.mlp = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(hidden_size, hidden_size, bias=True),
+        )
+
+    def forward(self, x):
+        b, t, _ = x.shape
+        x = rearrange(x, "b t (h w k) -> (b t) k h w",
+                      h=self.grid_size, w=self.grid_size).contiguous()
+        x = self.cnn(x)
+        x = self.proj(x.flatten(1))                                  # b*t, hidden
+        x = self.input_pos_encoder(rearrange(x, "(b t) c -> b t c", b=b, t=t))
+        x = rearrange(x, "b t c -> (b t) c").contiguous()
+        return self.mlp(x)
+
+
 # class LabelEmbedder(nn.Module):
 #     """
 #     Embeds class labels into vector representations. Also handles label dropout for classifier-free guidance.
@@ -305,6 +361,8 @@ class DiT(nn.Module):
         image_time_length=30,  # 时间序列长度
         static_channel=5,
         climate_channel=24,
+        climate_embedder="mlp",
+        climate_grid=10,
         vae_down_ratio=8,
         temporal_module_kwargs=None,
         time_embed_repeat="repeat",
@@ -348,7 +406,15 @@ class DiT(nn.Module):
 
         self.x_embedder = PatchEmbed(input_size, patch_size, in_channels, hidden_size, bias=True)
         self.t_embedder = TimestepEmbedder(hidden_size)
-        self.climate_embedder = ClimateEmbedder(climate_channel, hidden_size, image_time_length)
+        # climate_embedder: "mlp" = ClimateEmbedder (historical, one vector of
+        # weather per frame); "map" = MapClimateEmbedder (weather map per frame)
+        if climate_embedder == "mlp":
+            self.climate_embedder = ClimateEmbedder(climate_channel, hidden_size, image_time_length)
+        elif climate_embedder == "map":
+            self.climate_embedder = MapClimateEmbedder(climate_channel, hidden_size,
+                                                       image_time_length, climate_grid)
+        else:
+            raise ValueError(f"climate_embedder={climate_embedder!r} unknown, values: mlp, map")
         # 静态变量需要从原始大小进行embedding,而遥感图像只需要从latent space里面embedding
         self.static_embedder = PatchEmbed(input_size*vae_down_ratio, patch_size*vae_down_ratio, static_channel, hidden_size, bias=True)
         # self.y_embedder = LabelEmbedder(num_classes, hidden_size, class_dropout_prob)
@@ -395,8 +461,12 @@ class DiT(nn.Module):
         nn.init.normal_(self.t_embedder.mlp[2].weight, std=0.02)
 
         # Initialize climate embedding MLP:
-        nn.init.normal_(self.climate_embedder.mlp[0].weight, std=0.02)
-        nn.init.normal_(self.climate_embedder.mlp[2].weight, std=0.02)
+        if isinstance(self.climate_embedder, ClimateEmbedder):
+            nn.init.normal_(self.climate_embedder.mlp[0].weight, std=0.02)
+            nn.init.normal_(self.climate_embedder.mlp[2].weight, std=0.02)
+        else:
+            nn.init.normal_(self.climate_embedder.proj.weight, std=0.02)
+            nn.init.normal_(self.climate_embedder.mlp[1].weight, std=0.02)
 
         # Zero-out adaLN modulation layers in DiT blocks:
         for block in self.blocks:
